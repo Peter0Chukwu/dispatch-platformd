@@ -21,6 +21,7 @@ import { CUSTOMER_NAV } from './customer/nav';
 import { RIDER_NAV } from './rider/nav';
 import { adminNav } from './admin/nav';
 import { MessagingTestPanel } from '../components/MessagingTestPanel';
+import { PushAlertsCard } from '../components/PushAlertsCard';
 import { useSmsReady } from '../hooks/useHealth';
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
@@ -227,6 +228,7 @@ export default function SettingsPage({ portal }: { portal: 'Customer' | 'Rider' 
         </div>
 
         {portal === 'Admin' && <MessagingTestPanel />}
+        {portal === 'Rider' && <PushAlertsCard />}
 
         {/* Picture */}
         <Card>

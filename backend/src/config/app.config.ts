@@ -26,6 +26,12 @@ export class AppConfig {
   get databaseUrl() { return this.config.get('DATABASE_URL', { infer: true }); }
   get redisUrl() { return this.config.get('REDIS_URL', { infer: true }); }
   get paymentsMode() { return this.config.get('PAYMENTS_MODE', { infer: true }); }
+  /**
+   * How the two people on a job talk to each other. IN_APP needs no provider at all;
+   * CONSOLE means calling is off. Worth reporting publicly because "off" is invisible:
+   * the Call button simply greys out and nothing says why.
+   */
+  get voiceMode() { return this.config.get('VOICE_MODE', { infer: true }); }
   get paystackSecretKey(): string { return this.config.get('PAYSTACK_SECRET_KEY', { infer: true }); }
   get paystackPublicKey(): string { return this.config.get('PAYSTACK_PUBLIC_KEY', { infer: true }); }
   get flutterwaveSecretKey(): string { return this.config.get('FLUTTERWAVE_SECRET_KEY', { infer: true }); }
@@ -68,6 +74,35 @@ export class AppConfig {
   /** Number of proxy hops to trust when reading X-Forwarded-For. */
   get trustProxy(): number { return this.config.get('TRUST_PROXY', { infer: true }); }
   get storageDriver() { return this.config.get('STORAGE_DRIVER', { infer: true }); }
+  /**
+   * Where uploads really go.
+   *
+   * Only the LOCAL driver exists. The enum also accepts S3 and CLOUDINARY, and
+   * selecting one of those used to change nothing at all — the bytes were still
+   * written to this container's disk, which on a hosted platform is thrown away on
+   * the next deploy. The value now reports the truth rather than the intention.
+   */
+  get s3Endpoint() { return this.config.get('S3_ENDPOINT', { infer: true }); }
+  get s3Region() { return this.config.get('S3_REGION', { infer: true }); }
+  get s3Bucket() { return this.config.get('S3_BUCKET', { infer: true }); }
+  get s3AccessKeyId() { return this.config.get('S3_ACCESS_KEY_ID', { infer: true }); }
+  get s3SecretAccessKey() { return this.config.get('S3_SECRET_ACCESS_KEY', { infer: true }); }
+  get s3ForcePathStyle() { return this.config.get('S3_FORCE_PATH_STYLE', { infer: true }); }
+
+  /** Every value the S3 driver needs, and a sentence naming the one that is missing. */
+  get s3Missing(): string | null {
+    if (!this.s3Endpoint) return 'S3_ENDPOINT';
+    if (!this.s3Bucket) return 'S3_BUCKET';
+    if (!this.s3AccessKeyId) return 'S3_ACCESS_KEY_ID';
+    if (!this.s3SecretAccessKey) return 'S3_SECRET_ACCESS_KEY';
+    return null;
+  }
+
+  get storageDelivery(): string {
+    if (this.storageDriver === 'LOCAL') return 'LOCAL';
+    if (this.storageDriver === 'S3') return this.s3Missing ? 'S3_NO_KEYS' : 'S3';
+    return `${this.storageDriver}_NOT_IMPLEMENTED`;
+  }
   get storageLocalDir() { return this.config.get('STORAGE_LOCAL_DIR', { infer: true }); }
   get googleMapsApiKey(): string | undefined {
     const key = this.config.get('GOOGLE_MAPS_API_KEY', { infer: true });
@@ -79,6 +114,22 @@ export class AppConfig {
     const key = this.config.get('TERMII_API_KEY', { infer: true })?.trim();
     return key ? key : undefined;
   }
+  get vapidPublicKey(): string | undefined {
+    const key = this.config.get('VAPID_PUBLIC_KEY', { infer: true })?.trim();
+    return key ? key : undefined;
+  }
+  get vapidPrivateKey(): string | undefined {
+    const key = this.config.get('VAPID_PRIVATE_KEY', { infer: true })?.trim();
+    return key ? key : undefined;
+  }
+  get vapidSubject(): string { return this.config.get('VAPID_SUBJECT', { infer: true }); }
+
+  /** What the health block says: a half-configured push sender delivers nothing. */
+  get pushDelivery(): string {
+    if (!this.vapidPublicKey || !this.vapidPrivateKey) return 'OFF';
+    return 'WEB_PUSH';
+  }
+
   get resendApiKey(): string | undefined {
     const key = this.config.get('RESEND_API_KEY', { infer: true })?.trim();
     return key ? key : undefined;

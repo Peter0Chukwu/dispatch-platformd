@@ -16,6 +16,7 @@ import {
   adminStaffQuerySchema,
   assignDeliverySchema,
   createStaffSchema,
+  offlinePaymentSchema,
   dashboardQuerySchema,
   staffReasonSchema,
   updatePricingRuleSchema,
@@ -25,6 +26,7 @@ import {
   type AdminStaffQuery,
   type AssignDeliveryInput,
   type CreateStaffInput,
+  type OfflinePaymentInput,
   type DashboardQuery,
   type StaffReasonInput,
   type UpdatePricingRuleInput,
@@ -38,6 +40,7 @@ import { AdminDeliveriesService } from "./admin-deliveries.service";
 import { AdminAccountsService } from "./admin-accounts.service";
 import { AdminPricingService } from "./admin-pricing.service";
 import { AdminDispatchService } from "./admin-dispatch.service";
+import { PaymentsService } from "../payments/payments.service";
 import type { AuthPrincipal } from "../auth/auth.types";
 
 /**
@@ -56,6 +59,7 @@ export class AdminOpsController {
     private readonly accounts: AdminAccountsService,
     private readonly pricing: AdminPricingService,
     private readonly dispatchBoard: AdminDispatchService,
+    private readonly payments: PaymentsService,
   ) {}
 
   /* ─────────────────────────── dashboard ─────────────────────────── */
@@ -112,6 +116,35 @@ export class AdminOpsController {
   @RequirePermissions("delivery:read")
   deliveryDetail(@Param("id", new ParseUUIDPipe()) id: string) {
     return this.deliveries.detail(id);
+  }
+
+  /**
+   * RECORD A CASH OR BANK-TRANSFER PAYMENT.
+   *
+   * The desk takes money at the counter and on the phone; no gateway will ever confirm
+   * it, and until this route existed a delivery could sit UNPAID for ever. Same
+   * permission as issuing a refund, because it is the same thing in the other
+   * direction — a person moving a delivery's money by hand.
+   *
+   * The ledger entry carries the staff member's id. That is the whole control: the
+   * money is not "in the system", it is in the hands of a named person.
+   */
+  @Post("deliveries/:id/offline-payment")
+  @RequirePermissions("finance:refund:write")
+  recordOfflinePayment(
+    @CurrentUser() user: AuthPrincipal,
+    @Param("id", new ParseUUIDPipe()) id: string,
+    @Body(new ZodValidationPipe(offlinePaymentSchema)) input: OfflinePaymentInput,
+  ) {
+    return this.payments.recordOfflinePayment({
+      deliveryId: id,
+      method: input.method,
+      amountKobo: input.amountNaira === undefined ? undefined : BigInt(Math.round(input.amountNaira * 100)),
+      reference: input.reference,
+      note: input.note,
+      staffId: user.staffId!,
+      actorUserId: user.userId,
+    });
   }
 
   /* ──────────────────────── dispatch board (Phase 6) ──────────────────────── */

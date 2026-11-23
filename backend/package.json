@@ -23,6 +23,7 @@
     "seed": "tsx prisma/seed.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1175.0",
     "@dispatch/shared": "*",
     "@nestjs/common": "11.2.8",
     "@nestjs/config": "4.0.4",
@@ -41,6 +42,7 @@
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
     "socket.io": "^4.8.1",
+    "web-push": "^4.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -51,6 +53,7 @@
     "@types/express": "5.0.6",
     "@types/node": "22.20.5",
     "@types/supertest": "6.0.3",
+    "@types/web-push": "^3.6.4",
     "prisma": "6.19.3",
     "socket.io-client": "^4.8.1",
     "supertest": "7.3.1",

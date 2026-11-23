@@ -545,6 +545,31 @@ export function useCancelDelivery() {
   );
 }
 
+/**
+ * Record a cash or bank-transfer payment against a delivery.
+ *
+ * Same idea as a refund, so it sits next to one: a named staff member moves a
+ * delivery's money by hand, and the ledger keeps their name.
+ */
+export function useRecordOfflinePayment() {
+  return useAdminMutation(
+    (input: {
+      deliveryId: string;
+      method: "CASH" | "BANK_TRANSFER";
+      reference?: string;
+      note?: string;
+    }) =>
+      api.post<{ reference: string; method: string; amountFormatted: string }>(
+        `/admin/deliveries/${input.deliveryId}/offline-payment`,
+        {
+          method: input.method,
+          reference: input.reference?.trim() || undefined,
+          note: input.note?.trim() || undefined,
+        },
+      ),
+  );
+}
+
 export function useSetCustomerStatus() {
   return useAdminMutation(
     (input: {

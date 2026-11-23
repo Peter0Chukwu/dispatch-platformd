@@ -336,6 +336,7 @@ model User {
   refreshTokens       RefreshToken[]
   verifications       VerificationToken[]
   notifications       Notification[]
+  pushSubscriptions   PushSubscription[]
   addresses           Address[]
   auditLogs           AuditLog[]          @relation("ActorAuditLogs")
   cancelledDeliveries Delivery[]          @relation("DeliveryCanceller")
@@ -1386,6 +1387,30 @@ model Notification {
   @@index([userId, readAt])
   @@index([createdAt])
   @@map("notifications")
+}
+
+/// One browser or phone that has agreed to receive notifications.
+///
+/// The endpoint is issued by the browser's push service and is unique to that
+/// install; p256dh and auth are the keys the payload is encrypted with, so this
+/// table is a credential. It is never returned to any client, and a subscription
+/// the push service has forgotten (404/410) is deleted rather than retried for ever.
+model PushSubscription {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @db.Uuid
+  endpoint     String    @unique
+  p256dh       String
+  auth         String
+  userAgent    String?
+  /// Consecutive failed sends. A run of failures usually means the phone is gone.
+  failureCount Int       @default(0)
+  lastUsedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("push_subscriptions")
 }
 
 model AdminAlert {

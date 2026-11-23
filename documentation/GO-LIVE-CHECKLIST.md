@@ -4,6 +4,10 @@
 > or an observable result — nothing here says "verify it works" without saying how. Tick a box
 > only when you have seen the result with your own eyes.
 >
+> **Are you on Northflank + Supabase rather than a VPS?** Read `LAUNCH-READINESS.md` first:
+> sections A and C below describe a Docker-on-a-box deployment you do not have, and two
+> items that were blockers there (SMS, and building the images yourself) are not.
+>
 > Items marked **⛔ BLOCKER** must be ticked before real money moves. Items marked
 > **⚠️ VPS-ONLY** cannot be verified in the build environment (no Docker there) and are
 > therefore the most likely place for a first-deploy surprise.
@@ -21,7 +25,17 @@ Copy this file to a ticket or a text note and fill in the date and initials as y
 - [ ] **Docker installed and the deploy user in the `docker` group.** `docker compose version` → v2.x
 - [ ] **Time zone and clock correct.** `timedatectl` → `Africa/Lagos`; `date` matches your watch (JWT expiry and ledger timestamps depend on this)
 - [ ] **Disk has room for the database plus 14 backups.** `df -h /` → ≥ 20 GB free
-- [ ] **A way to get backups off the box** decided and configured (rclone/S3/snapshot) — see `RUNBOOK.md` §4.1
+- [ ] **A way to get backups off the box** decided and configured (rclone/S3/snapshot) — see `RUNBOOK.md` §4.1.
+      On Supabase Free there are **no automatic backups at all**: `.github/workflows/db-backup.yml`
+      runs a nightly `pg_dump` to a GitHub artifact once `SUPABASE_DATABASE_URL` is set as a secret.
+- [ ] **Uploads survive a redeploy.** ⛔ BLOCKER The S3 driver now exists. Set `STORAGE_DRIVER=S3`
+      with the four `S3_*` values (`STORAGE-SUPABASE.md`), or mount a volume and point
+      `STORAGE_LOCAL_DIR` at it. `/api/v1/health` must say `storage: S3`, and the boot log must say
+      `Uploads: S3 bucket …`. Prove it by uploading a rider document, redeploying, and opening it again.
+- [ ] **Push notifications switched on** for riders: VAPID keys set (`PUSH-NOTIFICATIONS.md`),
+      `/api/v1/health` says `push: WEB_PUSH`, and one real offer rings a real phone with the app
+      closed. Optional, but it is the difference between a rider seeing a job and a rider
+      wondering why the app is quiet.
 
 ## B. Configuration — one file, no guesses
 
@@ -80,8 +94,11 @@ Copy this file to a ticket or a text note and fill in the date and initials as y
 
 ## E. Messaging and maps — otherwise riders are told nothing
 
-- [ ] **SMS is not in `CONSOLE` mode.** ⛔ BLOCKER `SMS_MODE=TERMII` with a live `TERMII_API_KEY` and an approved sender ID
-- [ ] **A real signup OTP arrives on a real Nigerian number.** Record the number used: ______________
+- [ ] **SMS decided, either way.** `CONSOLE` is a legitimate launch setting: nothing in the
+      product needs a text, and the app now says so instead of offering a code box it cannot
+      fill. Only set `SMS_MODE=TERMII` when you actually have a key and an approved sender ID
+      (`SMS-SETUP.md`), and then:
+- [ ] **A real signup OTP arrives on a real Nigerian number** — including one on DND. Record the number used: ______________
 - [ ] **Email is not in `CONSOLE` mode.** `EMAIL_MODE=RESEND`, `RESEND_API_KEY` set, `EMAIL_FROM` on a domain you have verified with the provider
 - [ ] **A verification email lands in an inbox** (and not in spam — check SPF/DKIM if it does)
 - [ ] **Maps:** either `MAPS_PROVIDER=STUB` **knowingly** accepted for launch, or `GEOAPIFY` with a free key (recommended) / `GOOGLE` with a billed key, and the web rebuilt with the matching `VITE_` variable (`docker compose build web`)
@@ -98,6 +115,9 @@ Copy this file to a ticket or a text note and fill in the date and initials as y
 
 ## G. Proof that it works, on the real deployment
 
+- [ ] **Terms and Privacy pages published**, and the box the customer ticks at booking points
+      at them. You store ID documents and home addresses: NDPR expects a stated purpose, a
+      retention period and a contact.
 - [ ] **Backup taken and restored once on this box** ⛔ BLOCKER
       ```bash
       bash scripts/db-backup.sh --dir /var/backups/dispatch

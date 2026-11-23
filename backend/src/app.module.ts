@@ -26,6 +26,7 @@ import { RiderJobsModule } from './rider-jobs/rider-jobs.module';
 import { UsersModule } from './users/users.module';
 import { AuditModule } from './audit/audit.module';
 import { MessagingModule } from './messaging/messaging.module';
+import { PushModule } from './push/push.module';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { RequestIdMiddleware } from './common/middleware/request-id.middleware';
@@ -35,6 +36,7 @@ import { PermissionsGuard } from './auth/guards/permissions.guard';
 
 @Module({
   imports: [
+    PushModule,
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,

@@ -1,80 +1,118 @@
-SMS — you do not have to sign up for anything
+Three problems, three fixes — all done
 ===============================================================================
+Every gap I listed is closed in code. Two need a few values on the host before they
+do anything; one works the moment this deploys.
 
-Good. Don't. I went back through the product and checked what actually depends on a
-text message leaving the server. The answer is: nothing.
+  git fetch && git checkout 59d054b        (or: git apply three-fixes.patch)
 
-  · signing up completes on the emailed link (Resend is live and working)
-  · booking a rider, offers, counters, chat, masked calls — all in-app, no SMS
-  · a rider who is offline misses the offer SMS, but the offer is still in their app
-
-So SMS is a nice-to-have sitting on top of a working product, not a hole in it. Leave
-it off. That is a legitimate answer, not a shortcut.
-
-BUT I FOUND SOMETHING WHILE CHECKING, AND IT WAS REAL
--------------------------------------------------------------------------------
-The app was still OFFERING phone confirmation on a deployment that cannot send texts.
-Three places:
-
-  · Settings: a "Verify now" link
-  · every portal: a "Your phone number is not verified" banner that could never be
-    cleared, no matter what the customer did
-  · the verification screen: a 6-digit code box under the words "we sent a 6-digit
-    code" — and in production the API deliberately does not return the code, so the
-    customer sat there with nothing to type
-
-In development the code is shown on screen, so this never bit you. In production it is
-a dead end that quietly says the product is broken.
-
-That is fixed now:
-
-  · the API refuses out loud (503, "nothing was sent, and it is optional")
-  · Settings says "Not confirmed" instead of a link that goes nowhere
-  · the banner stays quiet
-  · step 2 of verification explains, in two sentences, that the step is off and that
-    email is all the account needs
-  · the customer home badge says "Phone on file", not a warning that never clears
-
-The moment you DO add a provider, all of it turns itself back on — the browser reads
-the API's own health block, which has always said whether SMS is really configured.
+  npm ci
+  npm run build --workspace @dispatch/shared
+  npx prisma migrate deploy                <-- ONE new migration (push subscriptions)
+  Then redeploy BOTH services (the web bundle changed: sw.js is new).
 
 -------------------------------------------------------------------------------
-ON TERMII, HONESTLY
+1. STORAGE — a licence now survives Monday
+-------------------------------------------------------------------------------
+There was never an S3 driver; the setting was decorative. There is one now, and it
+speaks Supabase Storage.
 
-Email cost you a DNS records afternoon. SMS will cost you more, because it is not a
-technical step at all: it is a business-verification step. An account, a sender ID a
-human approves, and the DND route that Termii switches on by hand after you email
-support. Days, sometimes weeks. There is no self-serve way to reach every network —
-anyone who tells you otherwise is selling the generic route, which silently fails on
-do-not-disturb numbers, which in Nigeria is most of them.
+  Storage -> New bucket -> "documents", private
+  Project Settings -> Storage -> S3 access keys -> create
+  endpoint = https://<project-ref>.supabase.co/storage/v1/s3
 
-So: do it when a customer asks for texts, or before you run a paid-marketing push.
-Not before launch. I have written it all down in documentation/SMS-SETUP.md so it is a
-checklist when that day comes rather than a research project.
+On the API service:
 
-If you ever want it faster than Termii's review, say so and I will add a second driver
-for a provider that issues OTP sender names at sign-up (Robase, Arkesel, Sendar). That
-is roughly forty lines in one file — worth doing the day you decide, not before.
+  STORAGE_DRIVER=S3
+  S3_ENDPOINT=https://<project-ref>.supabase.co/storage/v1/s3
+  S3_REGION=auto
+  S3_BUCKET=documents
+  S3_ACCESS_KEY_ID=...
+  S3_SECRET_ACCESS_KEY=...
+
+Restart. The boot log says "Uploads: S3 bucket documents". If it says "LOCAL DISK ...
+files are lost on redeploy", it also names the exact value that is missing — no more
+silent downgrade. /api/v1/health now reports storage: S3 | LOCAL.
+
+Proof, and it has to be this: upload a rider document, restart the API, open it again.
+Before this change, step two was a 404 nobody could explain.
+
+Full steps: documentation/STORAGE-SUPABASE.md
+
+Files uploaded before today are gone — they were on a container that has already been
+replaced. Those riders upload again; the old keys error honestly instead of showing a
+blank image.
 
 -------------------------------------------------------------------------------
-HOW TO APPLY  (two commits: 4135791 then bbcb11b)
+2. PUSH — an offer now reaches a phone in a pocket
+-------------------------------------------------------------------------------
+No Firebase account, no OneSignal, no per-message cost. The browser's own push service,
+keys you generate once:
 
-  Option A   git fetch && git checkout bbcb11b
-             then: npm ci
-                   npm run build --workspace @dispatch/shared
+  npx web-push generate-vapid-keys
 
-  Option B   git apply last-two.patch
+  VAPID_PUBLIC_KEY=...
+  VAPID_PRIVATE_KEY=...
+  VAPID_SUBJECT=mailto:support@traderswelfarelogistics.online
 
-  Then push and deploy BOTH services — the web bundle changed.
+Then a rider goes to Settings -> Job alerts -> Turn on job alerts, and the phone rings
+when a job is offered — with the app closed. The card says which of the three blocks is
+in the way when it cannot work (browser, permission, server), because "enable
+notifications" is useless advice on an iPhone in a Safari tab.
 
+What gets pushed: the offer, alongside the socket event and the optional SMS.
+"TWL-2401-0007 (2.4 km to pickup) · ₦1,500 to you · 45s to accept" — tapping it opens
+the offers screen.
+
+Housekeeping is built in: a phone that uninstalls the app answers 410 and is deleted
+first time; ten consecutive failures and it goes too; a shared phone reassigns to the
+newest rider instead of double-firing.
+
+One warning: do not rotate those VAPID keys later. Every existing subscription dies
+silently and each rider has to switch alerts on again.
+
+Full steps: documentation/PUSH-NOTIFICATIONS.md
+
+-------------------------------------------------------------------------------
+3. CASH AND BANK TRANSFERS — no gateway needed
+-------------------------------------------------------------------------------
+Admin -> Deliveries -> open one -> "Record a payment". Choose Cash or Bank transfer,
+add the reference for a transfer, and the delivery is PAID.
+
+It is not a shortcut, it is the same road a card payment takes: a real payments row with
+provider CASH or BANK_TRANSFER, the same double-entry ledger, the same revenue split and
+commission, the same realtime update on the dashboard. Your staff id is on the journal
+entry — that is the control, because the money is in a named person's hands.
+
+Two refusals, both deliberate: the amount must equal the charge (part payments are not
+modelled, and a record that does not match the charge makes the ledger lie), and a
+transfer must carry a reference (a transfer with no reference is a claim, not a record).
+
+This also fixed an accounting bug I found on the way: a bank transfer was posting to
+Paystack's clearing account, so the bank balance and Paystack's balance both lied by the
+same amount. Cash goes to cash, transfers to the bank, and an unknown provider is
+refused rather than guessed.
+
+You can start taking money this week, before Paystack's review finishes.
+
+-------------------------------------------------------------------------------
 CHECKED HERE, NOT ASSUMED
-  · backend typecheck clean · frontend typecheck clean · production build completed
-  · 14 test files, 125 passing (2 new: the API refuses in production, and still
-    completes in development where the code is shown on screen)
+  backend typecheck clean · frontend typecheck clean · production build completed
+  (sw.js present in the bundle) · 17 test files, 140 tests passing, 15 of them new:
+   · storage: writes to the bucket with the right key and content type, refuses a
+     half-configured bucket instead of silently writing to disk, round-trips a local
+     file, reports a refused upload instead of pretending
+   · push: one encrypted send per device, 410 prunes, ten failures prune, no keys
+     means no work at all
+   · money: cash needs nothing, a transfer needs a reference, and the ledger routes
+     each to the right account
 
-WHAT TO LOOK AT AFTER DEPLOY  (two minutes, no sign-up needed)
-  1. /staff → Settings → the Messaging card says SMS "not sending" and names
-     TERMII_API_KEY as the missing thing. That is the truth, on purpose.
-  2. Settings → the Phone row reads "Not confirmed" — no dead link.
-  3. Sign out, register a customer, and you land on verification: step 1 is the email
-     link, step 2 says the phone step is off. No banner nagging you afterwards.
+WHAT TO DO AFTER DEPLOYING, IN ORDER
+  1. migrate deploy, then curl /api/v1/health and read storage and push
+  2. set the storage values, redeploy, upload + restart + open a document
+  3. set the VAPID keys, redeploy, switch job alerts on from a rider's phone
+  4. open a delivery as admin and record one cash payment — then look at
+     admin -> Finance and confirm the ledger still balances
+
+Still on your desk, unchanged by this: Paystack paperwork, Supabase Free having no
+backups (the workflow I added needs SUPABASE_DATABASE_URL), the demo logins that are
+still live, and a Terms page.

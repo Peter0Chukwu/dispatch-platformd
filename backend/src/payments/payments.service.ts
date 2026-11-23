@@ -436,6 +436,107 @@ export class PaymentsService {
     return this.findByReference(reference);
   }
 
+  /**
+   * RECORD MONEY THAT ARRIVED WITHOUT A GATEWAY.
+   *
+   * Cash at the door and a customer's bank transfer are how most of this trade is
+   * actually paid, and no gateway will ever confirm either. Without this, a business
+   * that has not finished Paystack onboarding cannot take a single naira — the
+   * delivery sits UNPAID and the customer is told to wait for a payment link that
+   * does not exist.
+   *
+   * The two offline methods are providers in their own right (`PaymentProvider` has
+   * carried CASH and BANK_TRANSFER since Phase 5), so the money takes exactly the
+   * same road as a card payment: a `payments` row, `settle()`, the same double-entry
+   * ledger, the same revenue split and the same realtime updates the dashboard
+   * listens to. Nothing here writes a balance by hand.
+   *
+   * Two deliberate refusals. The amount must equal the charge — partial payments are
+   * not modelled, and a ledger that half-credits revenue to a delivery is worse than
+   * no record at all. And a delivery already paid cannot be paid again: the second
+   * person at the counter is looking at a stale screen, not a second payment.
+   */
+  async recordOfflinePayment(input: {
+    deliveryId: string;
+    method: 'CASH' | 'BANK_TRANSFER';
+    amountKobo?: bigint;
+    reference?: string;
+    note?: string;
+    staffId: string;
+    actorUserId: string;
+  }) {
+    const delivery = await this.prisma.delivery.findUnique({
+      where: { id: input.deliveryId },
+      select: {
+        id: true,
+        reference: true,
+        chargeKobo: true,
+        paymentStatus: true,
+        customerId: true,
+      },
+    });
+    if (!delivery) throw AppError.notFound('Delivery');
+
+    if (delivery.paymentStatus === 'PAID') {
+      throw AppError.conflict('This delivery has already been paid for.', 'DELIVERY_ALREADY_PAID');
+    }
+    if (delivery.chargeKobo <= 0n) {
+      throw AppError.rule('This delivery has no charge to collect.', 'DELIVERY_NOT_PAYABLE');
+    }
+    if (input.amountKobo !== undefined && input.amountKobo !== delivery.chargeKobo) {
+      throw AppError.rule(
+        `The charge is ${formatNaira(delivery.chargeKobo)}. Record exactly that — part payments are not modelled, and a record that does not match the charge makes the ledger lie.`,
+      );
+    }
+
+    const provider: PaymentProvider = input.method === 'CASH' ? 'CASH' : 'BANK_TRANSFER';
+    // A reference a human can read in a bank statement, and that cannot collide with a
+    // gateway's. The suffix is the delivery's own short id, not a random guess.
+    const reference = `OFFLINE-${input.method === 'CASH' ? 'CASH' : 'TRF'}-${delivery.reference}`;
+
+    const created = await this.prisma.payment.create({
+      data: {
+        deliveryId: delivery.id,
+        customerId: delivery.customerId,
+        provider,
+        providerReference: reference,
+        amountKobo: delivery.chargeKobo,
+        feeKobo: 0n,
+        status: 'PENDING',
+        channel: input.method === 'CASH' ? 'cash' : 'bank_transfer',
+      },
+    });
+
+    const result = await this.settle(reference, {
+      status: 'SUCCESS',
+      // No gateway id: the bank's reference belongs to the customer's bank, not to us.
+      providerTransactionId: null,
+      amountKobo: delivery.chargeKobo,
+      feeKobo: 0n,
+      channel: input.method === 'CASH' ? 'cash' : 'bank_transfer',
+      raw: {
+        offline: true,
+        method: input.method,
+        customerReference: input.reference ?? null,
+        note: input.note ?? null,
+        recordedByStaffId: input.staffId,
+        recordedByUserId: input.actorUserId,
+        at: new Date().toISOString(),
+      },
+    });
+
+    this.logger.log(
+      `Offline ${input.method} payment recorded for ${delivery.reference} · ${formatNaira(delivery.chargeKobo)} · staff ${input.staffId}`,
+    );
+
+    return {
+      ...result,
+      reference,
+      method: input.method,
+      amountFormatted: formatNaira(delivery.chargeKobo),
+    };
+  }
+
   /** DEVELOPMENT ONLY — settle as if the gateway had confirmed. */
   async simulate(reference: string) {
     if (!this.simulated) {

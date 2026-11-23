@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { JournalEventType, Prisma } from '@prisma/client';
 import { PrismaService } from '../infra/prisma/prisma.service';
 import { AppError } from '../common/errors/app-error';
-import { ACCOUNTS } from './accounts';
+import { ACCOUNTS, CLEARING_ACCOUNT_FOR } from './accounts';
 
 export interface LedgerLineInput {
   /** Account code from `ACCOUNTS` (or any other seeded code). */
@@ -231,14 +231,20 @@ export class LedgerService {
     return account.normalBalance === 'DEBIT' ? debit - credit : credit - debit;
   }
 
-  /** Convenience for the common "money in from a provider" shape. */
+  /**
+   * Convenience for the common "money in from a provider" shape.
+   *
+   * Reads the one mapping in `accounts.ts` rather than its own chain of ternaries,
+   * which is how a bank transfer ended up landing in Paystack's clearing account:
+   * the map knew `BANK_TRANSFER` and this function had never heard of it. An unknown
+   * provider is a bug, not a default — it is refunded against the account named in
+   * the error rather than quietly inflating Paystack's balance.
+   */
   static clearingFor(provider: string): string {
-    return provider === 'FLUTTERWAVE'
-      ? ACCOUNTS.FLUTTERWAVE_CLEARING
-      : provider === 'WALLET'
-        ? ACCOUNTS.CUSTOMER_WALLET_LIABILITY
-        : provider === 'CASH'
-          ? ACCOUNTS.CASH_CLEARING
-          : ACCOUNTS.PAYSTACK_CLEARING;
+    const account = CLEARING_ACCOUNT_FOR[provider];
+    if (!account) {
+      throw AppError.validation([{ field: 'provider', message: `No clearing account for ${provider}` }]);
+    }
+    return account;
   }
 }

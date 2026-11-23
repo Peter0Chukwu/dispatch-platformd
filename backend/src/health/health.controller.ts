@@ -47,6 +47,21 @@ export class HealthController {
         site: this.config.frontendUrl,
         // The delivery truth, not just the mode: TERMII_NO_KEY sends nothing.
         sms: this.config.smsDelivery,
+        // IN_APP is a working feature that costs nothing; CONSOLE switches calling
+        // off. Reported as OFF rather than CONSOLE, because that is what it means.
+        voice: this.config.voiceMode === 'CONSOLE' ? 'OFF' : this.config.voiceMode,
+        /**
+         * Where uploaded documents live. `LOCAL` on a hosted container means they are
+         * lost on redeploy unless STORAGE_LOCAL_DIR is a mounted volume — the one
+         * piece of this platform whose durability is an infrastructure decision.
+         */
+        storage: this.config.storageDelivery,
+        /**
+         * Web push. `OFF` is honest and the rider portal says so out loud — an offer
+         * still arrives by socket while the app is open, and returns to the pool if it
+         * is missed, so this is a comfort feature rather than a dependency.
+         */
+        push: this.config.pushDelivery,
         email: this.config.emailDelivery,
       },
       checks: { database, redis: cache },

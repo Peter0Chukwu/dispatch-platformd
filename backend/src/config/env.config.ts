@@ -56,6 +56,16 @@ export const envSchema = z.object({
    * CONSOLE — off: the Call button explains that messaging is the way to talk.
    */
   VOICE_MODE: z.enum(['IN_APP', 'CONSOLE', 'TERMII']).default('IN_APP'),
+  /**
+   * Web push, for the rider who has put the phone in a pocket.
+   *
+   * Generated once with `npx web-push generate-vapid-keys`. The public key is handed
+   * to the browser (it has to be), the private key never leaves the server, and the
+   * subject is the contact the push services may use about this sender.
+   */
+  VAPID_PUBLIC_KEY: z.string().optional().default(''),
+  VAPID_PRIVATE_KEY: z.string().optional().default(''),
+  VAPID_SUBJECT: z.string().default('mailto:support@traderswelfarelogistics.online'),
   TERMII_API_KEY: z.string().optional().default(''),
   TERMII_SENDER_ID: z.string().default('TWL'),
   /**
@@ -82,8 +92,30 @@ export const envSchema = z.object({
    */
   TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(1),
 
+  /**
+   * Where uploaded files live.
+   *
+   * LOCAL  — this container's disk. Correct on a laptop; on a hosted platform it
+   *          is wiped by the next deploy, taking every rider's licence with it.
+   * S3     — any S3-compatible bucket, including Supabase Storage. The only
+   *          durable option that also works with more than one replica.
+   * CLOUDINARY — accepted by the enum, not implemented; a wrong value now says so
+   *          out loud instead of silently writing to disk.
+   */
   STORAGE_DRIVER: z.enum(['LOCAL', 'S3', 'CLOUDINARY']).default('LOCAL'),
   STORAGE_LOCAL_DIR: z.string().default('./storage'),
+  /** e.g. https://<project-ref>.supabase.co/storage/v1/s3 */
+  S3_ENDPOINT: z.string().optional().default(''),
+  /** Supabase and most S3-compatible services ignore this; AWS needs the real one. */
+  S3_REGION: z.string().default('auto'),
+  S3_BUCKET: z.string().optional().default(''),
+  S3_ACCESS_KEY_ID: z.string().optional().default(''),
+  S3_SECRET_ACCESS_KEY: z.string().optional().default(''),
+  /** Path-style URLs are what Supabase and MinIO expect; AWS prefers virtual-hosted. */
+  S3_FORCE_PATH_STYLE: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((value) => value === 'true'),
 
   DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(20),
   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(45),

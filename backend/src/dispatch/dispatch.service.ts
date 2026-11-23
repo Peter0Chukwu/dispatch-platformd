@@ -8,6 +8,7 @@ import { AppError } from '../common/errors/app-error';
 import { haversineKm } from '../pricing/distance';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { MessagingService } from '../messaging/messaging.service';
+import { PushService } from '../push/push.service';
 import { checkCounter } from './price-bands';
 
 /** Ignore riders whose last location is older than this when ranking candidates. */
@@ -57,6 +58,7 @@ export class DispatchService {
     private readonly config: AppConfig,
     private readonly realtime: RealtimeGateway,
     private readonly messaging: MessagingService,
+    private readonly push: PushService,
   ) {}
 
   get offerTimeoutSeconds(): number {
@@ -265,10 +267,20 @@ export class DispatchService {
         secondsLeft: this.offerTimeoutSeconds,
       });
 
-      // The socket only reaches a rider whose app is open. The SMS is the safety
-      // net for the rider who put the phone in their pocket; it is fire-and-forget
-      // because a messaging failure must never cost the delivery its offer.
+      // The socket only reaches a rider whose app is open. Two safety nets for the
+      // rider who put the phone in a pocket: a push notification (free, instant, needs
+      // the rider to have allowed it) and an SMS (costs money, reaches anyone). Both
+      // are fire-and-forget — a messaging failure must never cost the delivery its
+      // offer, and both can be missing without the offer disappearing.
       const kmText = candidate.distanceKm === null ? '' : ` (${candidate.distanceKm.toFixed(1)} km to pickup)`;
+      void this.push
+        .sendToRider(candidate.riderId, {
+          title: 'New job on your route',
+          body: `${delivery.reference}${kmText} · ${formatNaira(delivery.chargeKobo - commissionKobo)} to you · ${this.offerTimeoutSeconds}s to accept`,
+          tag: `offer-${assignment.id}`,
+          data: { url: '/rider/offers', deliveryId, assignmentId: assignment.id },
+        })
+        .catch((error: unknown) => this.logger.warn(`Offer push failed: ${String(error)}`));
       const phone = candidate.phone;
       if (phone) {
         void this.messaging

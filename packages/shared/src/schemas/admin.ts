@@ -167,3 +167,47 @@ export const testMessageSchema = z
     }
   });
 export type TestMessageInput = z.infer<typeof testMessageSchema>;
+
+/**
+ * MONEY THAT DID NOT COME THROUGH A GATEWAY.
+ *
+ * Cash on the doorstep and a customer's bank transfer are how most Nigerian
+ * deliveries are actually paid for, and until now the platform could not record
+ * either — which meant a business without a live Paystack account could not sell
+ * anything. The method is required because "cash" and "transfer" reconcile
+ * differently, and the reference is required for a transfer: a bank payment with no
+ * reference is a claim, not a record.
+ */
+export const offlinePaymentSchema = z
+  .object({
+    method: z.enum(['CASH', 'BANK_TRANSFER']),
+    /** What the staff member counted, in naira. Empty means the full charge. */
+    amountNaira: z.coerce.number().positive('Enter the amount received').max(10_000_000).optional(),
+    reference: z.string().trim().max(64).optional(),
+    note: z.string().trim().max(280).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.method === 'BANK_TRANSFER' && (value.reference ?? '').length < 3) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reference'],
+        message: 'Enter the transfer reference or the last digits of the transaction',
+      });
+    }
+  });
+export type OfflinePaymentInput = z.infer<typeof offlinePaymentSchema>;
+
+/**
+ * A BROWSER'S AGREEMENT TO BE NOTIFIED.
+ *
+ * The endpoint comes from the browser's push service, and p256dh/auth are the keys
+ * that encrypt the payload for that one device. They are validated for shape only:
+ * these are opaque strings, and rejecting one for looking odd would silently break a
+ * rider's only way of hearing about work.
+ */
+export const pushSubscriptionSchema = z.object({
+  endpoint: z.string().trim().url('A push subscription needs a valid endpoint').max(600),
+  p256dh: z.string().trim().min(20).max(200),
+  auth: z.string().trim().min(8).max(100),
+});
+export type PushSubscriptionInput = z.infer<typeof pushSubscriptionSchema>;

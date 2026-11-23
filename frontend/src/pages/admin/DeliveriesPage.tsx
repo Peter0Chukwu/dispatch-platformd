@@ -25,6 +25,7 @@ import {
   useAssignDelivery,
   useAssignableRiders,
   useCancelDelivery,
+  useRecordOfflinePayment,
   useAdminDelivery,
   type AdminDeliveryRow,
 } from "../../hooks/useAdmin";
@@ -310,7 +311,11 @@ function DeliveryDrawer({
 
   const [riderId, setRiderId] = useState("");
   const [reason, setReason] = useState("");
-  const [mode, setMode] = useState<"assign" | "cancel" | null>(null);
+  const [mode, setMode] = useState<"assign" | "cancel" | "pay" | null>(null);
+  const recordPayment = useRecordOfflinePayment();
+  const [payMethod, setPayMethod] = useState<"CASH" | "BANK_TRANSFER">("CASH");
+  const [payReference, setPayReference] = useState("");
+  const [payNote, setPayNote] = useState("");
 
   const delivery = detail.data;
   const finished = delivery ? FINISHED.includes(delivery.status) : false;
@@ -319,6 +324,9 @@ function DeliveryDrawer({
     setMode(null);
     setRiderId("");
     setReason("");
+    setPayMethod("CASH");
+    setPayReference("");
+    setPayNote("");
   };
 
   const submit = async () => {
@@ -335,6 +343,21 @@ function DeliveryDrawer({
           title: "Rider assigned",
           description: "The commission split is now frozen to that rider.",
         });
+      } else if (mode === "pay") {
+        const result = await recordPayment.mutateAsync({
+          deliveryId: delivery.id,
+          method: payMethod,
+          reference: payMethod === "BANK_TRANSFER" ? payReference.trim() : undefined,
+          note: payNote.trim() || undefined,
+        });
+        notify({
+          tone: "success",
+          title: `${result.amountFormatted} recorded`,
+          description:
+            payMethod === "CASH"
+              ? "Cash taken at the counter. The ledger says so, with your name on it."
+              : "Bank transfer recorded against this delivery. The ledger says so, with your name on it.",
+        });
       } else if (mode === "cancel") {
         await cancel.mutateAsync({
           deliveryId: delivery.id,
@@ -347,7 +370,12 @@ function DeliveryDrawer({
     } catch (error) {
       notify({
         tone: "error",
-        title: mode === "assign" ? "Could not assign" : "Could not cancel",
+        title:
+          mode === "assign"
+            ? "Could not assign"
+            : mode === "pay"
+              ? "Could not record the payment"
+              : "Could not cancel",
         description: (error as Error).message,
       });
     }
@@ -378,6 +406,16 @@ function DeliveryDrawer({
                 {delivery.rider ? "Reassign rider" : "Assign a rider"}
               </Button>
             )}
+            {hasPermission("finance:refund:write") &&
+              delivery.paymentStatus !== "PAID" &&
+              delivery.chargeKobo !== "0" && (
+                <Button
+                  variant={mode === "pay" ? "primary" : "secondary"}
+                  onClick={() => setMode("pay")}
+                >
+                  Record a payment
+                </Button>
+              )}
             {hasPermission("delivery:cancel") && !finished && (
               <Button
                 variant={mode === "cancel" ? "danger" : "secondary"}
@@ -466,6 +504,41 @@ function DeliveryDrawer({
                     />
                   </Field>
                 </>
+              ) : mode === "pay" ? (
+                <>
+                  <Select
+                    label="How was it paid?"
+                    value={payMethod}
+                    onChange={(event) => setPayMethod(event.target.value as "CASH" | "BANK_TRANSFER")}
+                    options={[
+                      { value: "CASH", label: "Cash" },
+                      { value: "BANK_TRANSFER", label: "Bank transfer" },
+                    ]}
+                    hint={`Recording ${delivery.chargeFormatted} against this delivery. The amount is the charge — part payments are not modelled.`}
+                  />
+                  {payMethod === "BANK_TRANSFER" && (
+                    <Field label="Transfer reference (required)" htmlFor="pay-reference">
+                      <Input
+                        id="pay-reference"
+                        placeholder="e.g. the last 6 digits, or the sender's narration"
+                        value={payReference}
+                        onChange={(event) => setPayReference(event.target.value)}
+                      />
+                    </Field>
+                  )}
+                  <Field label="Note (optional)" htmlFor="pay-note">
+                    <Input
+                      id="pay-note"
+                      placeholder="e.g. paid at the counter by the recipient"
+                      value={payNote}
+                      onChange={(event) => setPayNote(event.target.value)}
+                    />
+                  </Field>
+                  <p className="text-xs text-ink-500">
+                    Your name goes on the ledger entry. This cannot be undone from here — a
+                    mistake is corrected with a refund, so finance can see the correction.
+                  </p>
+                </>
               ) : (
                 <Field label="Reason (required)" htmlFor="cancel-reason">
                   <Textarea
@@ -484,13 +557,21 @@ function DeliveryDrawer({
                 <Button
                   size="sm"
                   variant={mode === "cancel" ? "danger" : "primary"}
-                  isLoading={assign.isPending || cancel.isPending}
+                  isLoading={assign.isPending || cancel.isPending || recordPayment.isPending}
                   disabled={
-                    mode === "assign" ? !riderId : reason.trim().length < 5
+                    mode === "assign"
+                      ? !riderId
+                      : mode === "pay"
+                        ? payMethod === "BANK_TRANSFER" && payReference.trim().length < 3
+                        : reason.trim().length < 5
                   }
                   onClick={() => void submit()}
                 >
-                  {mode === "assign" ? "Assign" : "Cancel delivery"}
+                  {mode === "assign"
+                    ? "Assign"
+                    : mode === "pay"
+                      ? "Record payment"
+                      : "Cancel delivery"}
                 </Button>
               </div>
             </div>

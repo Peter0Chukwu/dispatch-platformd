@@ -10,6 +10,7 @@ import { AppConfig } from './config/app.config';
 import { registerIndexPage } from './common/api-index-page';
 import { decideCorsOrigin } from './common/cors';
 import { MessagingService } from './messaging/messaging.service';
+import { StorageService } from './storage/storage.service';
 import { pageRedirectTarget } from './common/page-fallback';
 
 async function bootstrap(): Promise<void> {
@@ -113,12 +114,28 @@ async function bootstrap(): Promise<void> {
   // One line that answers "are customers actually receiving codes?" without
   // anyone having to read four environment variables.
   logger.log(app.get(MessagingService).describe());
+  logger.log(
+    config.pushDelivery === 'OFF'
+      ? 'Push: off (VAPID keys not set) — riders hear about work while the app is open'
+      : 'Push: web push configured — offers reach a rider with the screen off',
+  );
   // Where every verification and reset link will point. Stated at boot because the
   // alternative is finding out from a customer who cannot open their email.
   logger.log(`Email links will point at: ${config.frontendUrl}`);
   if (!config.frontendUrlAllowed) {
     logger.warn(
       `${config.frontendUrl} is not in CORS_ORIGINS — links will open, but the browser may refuse to sign in from that address.`,
+    );
+  }
+  // A file the rider uploaded must survive the next deploy. On a hosted platform it
+  // does not unless the directory is a mounted volume or a bucket — so say which one
+  // is in play, and say it loudly when it is the wrong one.
+  const storage = app.get(StorageService);
+  logger.log(`Uploads: ${storage.describe()}`);
+  if (!storage.usesS3 && config.nodeEnv === 'production') {
+    logger.warn(
+      'Uploads are on local disk in PRODUCTION: every rider licence, ID and report file ' +
+        'will be deleted by the next deploy unless that directory is a mounted volume.',
     );
   }
   if (config.paymentsMode === 'DEVELOPMENT') {
