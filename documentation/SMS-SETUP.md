@@ -73,6 +73,59 @@ SMS: Termii (dnd) · Email: Resend
 and `/api/v1/health` reports `"sms": "TERMII"` — or `"TERMII_NO_KEY"`, which is the
 case that used to be invisible.
 
+## A brand-new Termii account: what works tonight, and what does not
+
+A free/trial account comes with **one sender ID: `N-Alert`**, in exactly that casing, and
+it is not yours. `TWL` has to be applied for and approved by a human — days, sometimes
+weeks. Until then a send with `TERMII_SENDER_ID=TWL` comes back as:
+
+```
+{"code":"400","message":"Sender Id not found"}
+```
+
+which is a 200 response with an error in the body, and which is why the app now prints
+the provider's sentence on the verification screen instead of "we could not send the
+code".
+
+The other half is the route. `TERMII_CHANNEL=dnd` is the transactional route, it is what
+reaches do-not-disturb numbers, and it is **not enabled on a trial**. Starting out:
+
+```dotenv
+SMS_MODE=TERMII
+TERMII_API_KEY=<your key>
+TERMII_SENDER_ID=N-Alert     # the trial sender ID, exact case
+TERMII_CHANNEL=generic       # trial route: most numbers, not the DND ones
+```
+
+Restart, then **Admin → Settings → Messaging → Send test SMS** to your own phone. That
+should arrive from `N-Alert`. When it does, the pipe is proven — the only thing left is
+approval for a route and a name.
+
+Then, in this order:
+
+1. **Apply for your sender ID** (`TWL`) in the Termii dashboard. Days.
+2. **Ask support for the DND/transactional route.** Weeks — the Nigerian networks
+   approve it, not Termii alone. Start it the same day; you do not want to be waiting
+   on it the week you launch.
+3. When both land, set `TERMII_SENDER_ID=TWL` and `TERMII_CHANNEL=dnd` and re-run the
+   test — including to a number you know is on DND. That second test is the only one
+   that proves the DND route is really on.
+
+Until step 3, verification codes go out on the generic route: they still arrive on most
+numbers, and the app tells the customer the truth either way. Phone confirmation is
+optional, so nothing is blocked while you wait.
+
+### Reading a Termii error
+
+| Provider says | Means | Fix |
+| --- | --- | --- |
+| `Sender Id not found` | that sender ID is not approved on this account | `TERMII_SENDER_ID=N-Alert` until yours is approved |
+| `Invalid API key` / `Unauthorized` | key wrong, or a space got pasted with it | re-copy from Settings → API Keys |
+| `Insufficient balance` | trial credit is gone | top up |
+| `invalid channel` / channel not allowed | `dnd` selected but the DND route is not active | `TERMII_CHANNEL=generic` on a trial |
+| `Invalid phone number` | not a Nigerian mobile shape | check the number, `0803…` or `+234803…` |
+| no error, nothing arrives | generic route to a DND number | the DND route, or `N-Alert`… test to a non-DND phone |
+
 ## Proving it works — the button
 
 **Admin → Settings → Messaging.** Two cards (the configuration) and two buttons

@@ -1,0 +1,243 @@
+From 13b97a1a661bc94fe450e51384b9ff0bd5e41fcb Mon Sep 17 00:00:00 2001
+From: TWL Build <build@twl.local>
+Date: Thu, 26 Nov 2026 14:31:38 +0000
+Subject: [PATCH] fix(sms): say what Termii actually said, on the screen where
+ it matters
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A verification screen that says "we could not send the code" is a dead end for the
+person looking at it and a mystery for the person running the platform. Termii's answer
+to a refused message is specific — "Sender Id not found", "Insufficient balance",
+"invalid channel" — and it was being logged on the server and thrown away in the
+browser.
+
+The provider's sentence now travels the whole way: MessagingService already captured it,
+VerificationService now prefers it to its own category ("Termii rejected the message"),
+and the verification page prints it under the apology as "Server said: …". The resend
+button does the same instead of a generic line.
+
+This is the difference between guessing and knowing on a free Termii account, where the
+two things that actually block delivery are the trial sender ID (N-Alert, exact case,
+until yours is approved) and the DND route (not enabled on a trial, hence generic). Both
+are now written down in SMS-SETUP.md with the error-to-fix table.
+
+The test caught a real mistake while I was writing this: the first patch landed in the
+email path, where the same two lines appear, and the phone path still returned the
+internal category. That is why it is tested rather than eyeballed.
+
+1 new test (151 total), typecheck and build clean.
+---
+ backend/src/auth/verification.service.ts | 13 ++++--
+ backend/test/phone-verification.spec.ts  | 31 ++++++++++++++
+ documentation/SMS-SETUP.md               | 53 ++++++++++++++++++++++++
+ frontend/src/pages/auth/VerifyPage.tsx   | 26 ++++++++++--
+ 4 files changed, 117 insertions(+), 6 deletions(-)
+
+diff --git a/backend/src/auth/verification.service.ts b/backend/src/auth/verification.service.ts
+index 040d63c..ebc2df9 100644
+--- a/backend/src/auth/verification.service.ts
++++ b/backend/src/auth/verification.service.ts
+@@ -145,7 +145,14 @@ export class VerificationService {
+     return {
+       ...(this.exposeCodes ? { devToken: token } : {}),
+       delivered: delivery.delivered,
+-      deliveryReason: delivery.delivered ? undefined : delivery.reason,
++      /**
++       * The provider's own sentence when there is one.
++       *
++       * "Termii rejected the message" tells nobody anything; "Sender Id not found"
++       * tells the operator exactly which value to change. This reaches the browser so
++       * the person staring at a verification screen is not guessing.
++       */
++      deliveryReason: delivery.delivered ? undefined : (delivery.providerMessage ?? delivery.reason),
+     };
+   }
+ 
+@@ -207,9 +214,9 @@ export class VerificationService {
+       ...(this.exposeCodes ? { devCode: code } : {}),
+       expiresInSeconds: TTL.PHONE_OTP / 1000,
+       // The browser is told the truth: a code that never left the building must not
+-      // be described as "sent".
++      // be described as "sent" — and when the provider said why, it says that too.
+       delivered: delivery.delivered,
+-      deliveryReason: delivery.delivered ? undefined : delivery.reason,
++      deliveryReason: delivery.delivered ? undefined : (delivery.providerMessage ?? delivery.reason),
+     };
+   }
+ 
+diff --git a/backend/test/phone-verification.spec.ts b/backend/test/phone-verification.spec.ts
+index c44a2e5..f8e84d4 100644
+--- a/backend/test/phone-verification.spec.ts
++++ b/backend/test/phone-verification.spec.ts
+@@ -49,6 +49,37 @@ describe('phone confirmation when texting is switched off', () => {
+     expect(prisma.verificationToken.create).not.toHaveBeenCalled();
+   });
+ 
++  it('passes the provider\'s own words to the browser, not a shrug', async () => {
++    // A real Termii refusal: HTTP 200 with an error inside the body.
++    const messaging = {
++      smsDelivers: true,
++      sendSms: async () => ({
++        delivered: false,
++        driver: 'termii',
++        reason: 'Termii rejected the message',
++        providerStatus: 200,
++        providerMessage: 'Sender Id not found',
++      }),
++    };
++    const prisma = {
++      verificationToken: {
++        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
++        create: vi.fn().mockResolvedValue({ id: 'tok-1' }),
++      },
++    };
++    const service = new VerificationService(
++      prisma as never,
++      messaging as never,
++      {} as never,
++      configWith({ NODE_ENV: 'production' }) as never,
++    );
++
++    const result = await service.sendPhoneOtp(user);
++    expect(result.delivered).toBe(false);
++    // The sentence the operator needs, not the internal category.
++    expect(result.deliveryReason).toBe('Sender Id not found');
++  });
++
+   it('still completes outside production, where the code is shown on screen', async () => {
+     messaging = new MessagingService(configWith({ SMS_MODE: 'CONSOLE' }) as never);
+     const prisma = {
+diff --git a/documentation/SMS-SETUP.md b/documentation/SMS-SETUP.md
+index 4bdd958..e828ae9 100644
+--- a/documentation/SMS-SETUP.md
++++ b/documentation/SMS-SETUP.md
+@@ -73,6 +73,59 @@ SMS: Termii (dnd) · Email: Resend
+ and `/api/v1/health` reports `"sms": "TERMII"` — or `"TERMII_NO_KEY"`, which is the
+ case that used to be invisible.
+ 
++## A brand-new Termii account: what works tonight, and what does not
++
++A free/trial account comes with **one sender ID: `N-Alert`**, in exactly that casing, and
++it is not yours. `TWL` has to be applied for and approved by a human — days, sometimes
++weeks. Until then a send with `TERMII_SENDER_ID=TWL` comes back as:
++
++```
++{"code":"400","message":"Sender Id not found"}
++```
++
++which is a 200 response with an error in the body, and which is why the app now prints
++the provider's sentence on the verification screen instead of "we could not send the
++code".
++
++The other half is the route. `TERMII_CHANNEL=dnd` is the transactional route, it is what
++reaches do-not-disturb numbers, and it is **not enabled on a trial**. Starting out:
++
++```dotenv
++SMS_MODE=TERMII
++TERMII_API_KEY=<your key>
++TERMII_SENDER_ID=N-Alert     # the trial sender ID, exact case
++TERMII_CHANNEL=generic       # trial route: most numbers, not the DND ones
++```
++
++Restart, then **Admin → Settings → Messaging → Send test SMS** to your own phone. That
++should arrive from `N-Alert`. When it does, the pipe is proven — the only thing left is
++approval for a route and a name.
++
++Then, in this order:
++
++1. **Apply for your sender ID** (`TWL`) in the Termii dashboard. Days.
++2. **Ask support for the DND/transactional route.** Weeks — the Nigerian networks
++   approve it, not Termii alone. Start it the same day; you do not want to be waiting
++   on it the week you launch.
++3. When both land, set `TERMII_SENDER_ID=TWL` and `TERMII_CHANNEL=dnd` and re-run the
++   test — including to a number you know is on DND. That second test is the only one
++   that proves the DND route is really on.
++
++Until step 3, verification codes go out on the generic route: they still arrive on most
++numbers, and the app tells the customer the truth either way. Phone confirmation is
++optional, so nothing is blocked while you wait.
++
++### Reading a Termii error
++
++| Provider says | Means | Fix |
++| --- | --- | --- |
++| `Sender Id not found` | that sender ID is not approved on this account | `TERMII_SENDER_ID=N-Alert` until yours is approved |
++| `Invalid API key` / `Unauthorized` | key wrong, or a space got pasted with it | re-copy from Settings → API Keys |
++| `Insufficient balance` | trial credit is gone | top up |
++| `invalid channel` / channel not allowed | `dnd` selected but the DND route is not active | `TERMII_CHANNEL=generic` on a trial |
++| `Invalid phone number` | not a Nigerian mobile shape | check the number, `0803…` or `+234803…` |
++| no error, nothing arrives | generic route to a DND number | the DND route, or `N-Alert`… test to a non-DND phone |
++
+ ## Proving it works — the button
+ 
+ **Admin → Settings → Messaging.** Two cards (the configuration) and two buttons
+diff --git a/frontend/src/pages/auth/VerifyPage.tsx b/frontend/src/pages/auth/VerifyPage.tsx
+index 6a9f74c..500fa20 100644
+--- a/frontend/src/pages/auth/VerifyPage.tsx
++++ b/frontend/src/pages/auth/VerifyPage.tsx
+@@ -25,6 +25,9 @@ export default function VerifyPage() {
+       devCode?: string;
+       emailDelivered?: boolean;
+       smsDelivered?: boolean;
++      /** The provider's own words when a message failed — "Sender Id not found". */
++      emailReason?: string;
++      smsReason?: string;
+     };
+     rider?: boolean;
+   };
+@@ -39,6 +42,12 @@ export default function VerifyPage() {
+    */
+   const emailFailed = state.verification?.emailDelivered === false;
+   const smsFailed = state.verification?.smsDelivered === false;
++  /**
++   * Why, in the provider's words. Shown in small type under the apology: a customer
++   * can ignore it, and the person running the platform can act on it — this is the
++   * difference between "the code did not send" and "Sender Id not found".
++   */
++  const failureReason = state.verification?.smsReason ?? state.verification?.emailReason ?? null;
+ 
+   /**
+    * Phone confirmation is optional. If this deployment has no SMS provider the code
+@@ -111,7 +120,12 @@ export default function VerifyPage() {
+   const resend = async () => {
+     setBusy('resend');
+     try {
+-      const response = await api.post<{ devCode?: string; message: string; delivered?: boolean }>(
++      const response = await api.post<{
++        devCode?: string;
++        message: string;
++        delivered?: boolean;
++        deliveryReason?: string;
++      }>(
+         '/auth/otp/request',
+         { phone },
+         { skipAuthRefresh: true },
+@@ -120,8 +134,9 @@ export default function VerifyPage() {
+       if (response.delivered === false) {
+         setStatus({
+           tone: 'danger',
+-          message:
+-            'We could not send the code to that number just now. Check the number and try again in a minute.',
++          message: response.deliveryReason
++            ? `We could not send the code. The message service said: ${response.deliveryReason}`
++            : 'We could not send the code to that number just now. Check the number and try again in a minute.',
+         });
+         return;
+       }
+@@ -195,6 +210,11 @@ export default function VerifyPage() {
+                 : 'We could not send the SMS just now.'}{' '}
+             Your account exists and nothing is lost — use the resend buttons below, or contact support
+             if it keeps happening.
++            {failureReason && (
++              <span className="mt-1.5 block font-mono text-[11px] leading-relaxed text-warning-800/80">
++                Server said: {failureReason}
++              </span>
++            )}
+           </Alert>
+         )}
+ 
+-- 
+2.47.3
+

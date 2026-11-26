@@ -49,6 +49,37 @@ describe('phone confirmation when texting is switched off', () => {
     expect(prisma.verificationToken.create).not.toHaveBeenCalled();
   });
 
+  it('passes the provider\'s own words to the browser, not a shrug', async () => {
+    // A real Termii refusal: HTTP 200 with an error inside the body.
+    const messaging = {
+      smsDelivers: true,
+      sendSms: async () => ({
+        delivered: false,
+        driver: 'termii',
+        reason: 'Termii rejected the message',
+        providerStatus: 200,
+        providerMessage: 'Sender Id not found',
+      }),
+    };
+    const prisma = {
+      verificationToken: {
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+        create: vi.fn().mockResolvedValue({ id: 'tok-1' }),
+      },
+    };
+    const service = new VerificationService(
+      prisma as never,
+      messaging as never,
+      {} as never,
+      configWith({ NODE_ENV: 'production' }) as never,
+    );
+
+    const result = await service.sendPhoneOtp(user);
+    expect(result.delivered).toBe(false);
+    // The sentence the operator needs, not the internal category.
+    expect(result.deliveryReason).toBe('Sender Id not found');
+  });
+
   it('still completes outside production, where the code is shown on screen', async () => {
     messaging = new MessagingService(configWith({ SMS_MODE: 'CONSOLE' }) as never);
     const prisma = {

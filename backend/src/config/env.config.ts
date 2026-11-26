@@ -126,6 +126,11 @@ export const envSchema = z.object({
   DISPATCH_TICK_MS: z.coerce.number().int().positive().default(5000),
   /** After this many rounds with nobody available, dispatch stops and raises an alert. */
   DISPATCH_MAX_ROUNDS: z.coerce.number().int().positive().max(20).default(4),
+  /**
+   * How far each dispatch round looks, nearest ring first. `branch` (or 0) means
+   * "everyone in this branch". Default: 10, 20, 35, whole branch.
+   */
+  DISPATCH_RADIUS_KM: z.string().default('10,20,35,branch'),
   TRACKING_PING_INTERVAL_SECONDS: z.coerce.number().int().positive().default(15),
   LOCATION_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
 });

@@ -25,6 +25,9 @@ export default function VerifyPage() {
       devCode?: string;
       emailDelivered?: boolean;
       smsDelivered?: boolean;
+      /** The provider's own words when a message failed — "Sender Id not found". */
+      emailReason?: string;
+      smsReason?: string;
     };
     rider?: boolean;
   };
@@ -39,6 +42,12 @@ export default function VerifyPage() {
    */
   const emailFailed = state.verification?.emailDelivered === false;
   const smsFailed = state.verification?.smsDelivered === false;
+  /**
+   * Why, in the provider's words. Shown in small type under the apology: a customer
+   * can ignore it, and the person running the platform can act on it — this is the
+   * difference between "the code did not send" and "Sender Id not found".
+   */
+  const failureReason = state.verification?.smsReason ?? state.verification?.emailReason ?? null;
 
   /**
    * Phone confirmation is optional. If this deployment has no SMS provider the code
@@ -111,7 +120,12 @@ export default function VerifyPage() {
   const resend = async () => {
     setBusy('resend');
     try {
-      const response = await api.post<{ devCode?: string; message: string; delivered?: boolean }>(
+      const response = await api.post<{
+        devCode?: string;
+        message: string;
+        delivered?: boolean;
+        deliveryReason?: string;
+      }>(
         '/auth/otp/request',
         { phone },
         { skipAuthRefresh: true },
@@ -120,8 +134,9 @@ export default function VerifyPage() {
       if (response.delivered === false) {
         setStatus({
           tone: 'danger',
-          message:
-            'We could not send the code to that number just now. Check the number and try again in a minute.',
+          message: response.deliveryReason
+            ? `We could not send the code. The message service said: ${response.deliveryReason}`
+            : 'We could not send the code to that number just now. Check the number and try again in a minute.',
         });
         return;
       }
@@ -195,6 +210,11 @@ export default function VerifyPage() {
                 : 'We could not send the SMS just now.'}{' '}
             Your account exists and nothing is lost — use the resend buttons below, or contact support
             if it keeps happening.
+            {failureReason && (
+              <span className="mt-1.5 block font-mono text-[11px] leading-relaxed text-warning-800/80">
+                Server said: {failureReason}
+              </span>
+            )}
           </Alert>
         )}
 

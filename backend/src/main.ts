@@ -11,6 +11,7 @@ import { registerIndexPage } from './common/api-index-page';
 import { decideCorsOrigin } from './common/cors';
 import { MessagingService } from './messaging/messaging.service';
 import { StorageService } from './storage/storage.service';
+import { describeRadiusSchedule } from './common/radius';
 import { pageRedirectTarget } from './common/page-fallback';
 
 async function bootstrap(): Promise<void> {
@@ -132,6 +133,12 @@ async function bootstrap(): Promise<void> {
   // is in play, and say it loudly when it is the wrong one.
   const storage = app.get(StorageService);
   logger.log(`Uploads: ${storage.describe()}`);
+  // The search widens round by round; printing it means an operator can see why a
+  // booking near the edge of the branch was offered late, without reading code.
+  logger.log(
+    `Dispatch: every ${config.dispatchTickMs} ms · radius ${describeRadiusSchedule(config.dispatchRadiusKm)} · ` +
+      `${config.offerTimeoutSeconds}s per round, ${config.dispatchMaxRounds} rounds`,
+  );
   if (!storage.usesS3 && config.nodeEnv === 'production') {
     logger.warn(
       'Uploads are on local disk in PRODUCTION: every rider licence, ID and report file ' +

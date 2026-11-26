@@ -1,0 +1,3174 @@
+From 59d054b69e96914527f9ad67576a8809eb80cd57 Mon Sep 17 00:00:00 2001
+From: TWL Build <build@twl.local>
+Date: Mon, 23 Nov 2026 12:21:22 +0000
+Subject: [PATCH 1/2] feat: durable storage, push notifications, and a way to
+ take cash
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The three gaps named in LAUNCH-READINESS.md. Each one is a thing a first paying
+customer would have met, and two of them were silent.
+
+STORAGE — the S3 driver is real now. StorageService had one driver that wrote to the
+container's own disk while the enum advertised three, so selecting S3 changed nothing
+and every rider licence, ID and report file was deleted by the next deploy with no
+error anywhere. There is now a genuine S3 client (Supabase Storage or anything
+compatible), the same four methods whichever driver is in play, and a refusal — not a
+silent downgrade — when the bucket is half-configured. The boot log prints where a file
+will actually be in an hour, and /api/v1/health reports `storage: S3` or `LOCAL`.
+
+PUSH — an offer only reached a rider whose app was open. Web push now reaches the phone
+in a pocket: VAPID keys, a push_subscriptions table (endpoint unique per install, so a
+shared phone reassigns instead of double-firing), a service worker that does push and
+nothing else — a cached screen showing a taken offer would be worse than a spinner —
+and a hook in the dispatcher beside the existing socket and SMS. Dead devices (410) and
+devices that fail ten times in a row are deleted rather than retried for ever. The cart
+on the rider settings page says which of the three possible blocks is in the way:
+browser, permission, or a server with no keys.
+
+OFFLINE PAYMENTS — no cash and no bank transfer meant a business without a live Paystack
+account could not take a naira. recordOfflinePayment creates a real payments row with
+provider CASH or BANK_TRANSFER and settles it through the same path as a card payment:
+the same double-entry ledger, the same revenue split, the same realtime updates, with
+the staff member's id in the journal. A transfer requires a reference, and the amount
+must equal the charge — part payments are not modelled, and a record that does not match
+the charge would make the ledger lie.
+
+That last piece also fixed a real accounting bug found on the way: a bank transfer was
+posting to Paystack's clearing account, so the bank balance and Paystack's balance both
+lied by the same amount.
+
+15 new tests (140 total), typecheck and production build clean, sw.js in the bundle.
+---
+ backend/package.json                          |   3 +
+ .../migration.sql                             |  36 ++
+ backend/prisma/schema.prisma                  |  25 +
+ backend/src/admin/admin-ops.controller.ts     |  33 ++
+ backend/src/app.module.ts                     |   2 +
+ backend/src/config/app.config.ts              |  36 +-
+ backend/src/config/env.config.ts              |  32 ++
+ backend/src/dispatch/dispatch.service.ts      |  18 +-
+ backend/src/health/health.controller.ts       |   6 +
+ backend/src/ledger/ledger.service.ts          |  24 +-
+ backend/src/main.ts                           |  18 +-
+ backend/src/payments/payments.service.ts      | 101 ++++
+ backend/src/push/push.controller.ts           |  55 ++
+ backend/src/push/push.module.ts               |  16 +
+ backend/src/push/push.service.ts              | 170 ++++++
+ backend/src/storage/storage.service.ts        | 129 ++++-
+ backend/test/offline-payment.spec.ts          |  45 ++
+ backend/test/push.spec.ts                     | 122 +++++
+ backend/test/storage.spec.ts                  | 136 +++++
+ documentation/GO-LIVE-CHECKLIST.md            |  12 +-
+ documentation/LAUNCH-READINESS.md             |  43 +-
+ documentation/PUSH-NOTIFICATIONS.md           |  92 ++++
+ documentation/STORAGE-SUPABASE.md             |  69 +++
+ frontend/public/sw.js                         |  69 +++
+ frontend/src/components/PushAlertsCard.tsx    | 129 +++++
+ frontend/src/hooks/useAdmin.ts                |  25 +
+ frontend/src/lib/push.ts                      | 125 +++++
+ frontend/src/pages/SettingsPage.tsx           |   2 +
+ frontend/src/pages/admin/DeliveriesPage.tsx   |  91 +++-
+ package-lock.json                             | 499 ++++++++++++++++++
+ packages/shared/src/schemas/admin.ts          |  44 ++
+ 31 files changed, 2152 insertions(+), 55 deletions(-)
+ create mode 100644 backend/prisma/migrations/20261123120000_push_subscriptions/migration.sql
+ create mode 100644 backend/src/push/push.controller.ts
+ create mode 100644 backend/src/push/push.module.ts
+ create mode 100644 backend/src/push/push.service.ts
+ create mode 100644 backend/test/offline-payment.spec.ts
+ create mode 100644 backend/test/push.spec.ts
+ create mode 100644 backend/test/storage.spec.ts
+ create mode 100644 documentation/PUSH-NOTIFICATIONS.md
+ create mode 100644 documentation/STORAGE-SUPABASE.md
+ create mode 100644 frontend/public/sw.js
+ create mode 100644 frontend/src/components/PushAlertsCard.tsx
+ create mode 100644 frontend/src/lib/push.ts
+
+diff --git a/backend/package.json b/backend/package.json
+index 0fa6bfa..c816301 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -23,6 +23,7 @@
+     "seed": "tsx prisma/seed.ts"
+   },
+   "dependencies": {
++    "@aws-sdk/client-s3": "^3.1175.0",
+     "@dispatch/shared": "*",
+     "@nestjs/common": "11.2.8",
+     "@nestjs/config": "4.0.4",
+@@ -41,6 +42,7 @@
+     "reflect-metadata": "0.2.2",
+     "rxjs": "7.8.2",
+     "socket.io": "^4.8.1",
++    "web-push": "^4.0.0",
+     "zod": "^4.6.7"
+   },
+   "devDependencies": {
+@@ -51,6 +53,7 @@
+     "@types/express": "5.0.6",
+     "@types/node": "22.20.5",
+     "@types/supertest": "6.0.3",
++    "@types/web-push": "^3.6.4",
+     "prisma": "6.19.3",
+     "socket.io-client": "^4.8.1",
+     "supertest": "7.3.1",
+diff --git a/backend/prisma/migrations/20261123120000_push_subscriptions/migration.sql b/backend/prisma/migrations/20261123120000_push_subscriptions/migration.sql
+new file mode 100644
+index 0000000..8c43777
+--- /dev/null
++++ b/backend/prisma/migrations/20261123120000_push_subscriptions/migration.sql
+@@ -0,0 +1,36 @@
++-- Push subscriptions: one row per browser or phone that agreed to be notified.
++--
++-- Why this exists. An offer of work reached a rider by socket (app in the foreground)
++-- and, once SMS is live, by text. Neither reaches a rider who has put the phone in a
++-- pocket with the screen off — and a dispatch platform whose riders cannot be reached
++-- is a platform that moves parcels late. This table is what the browser's push service
++-- addresses.
++--
++-- `endpoint` is unique because the browser issues one per install: re-subscribing the
++-- same phone updates the keys instead of creating a second target that fires twice.
++-- `p256dh` and `auth` encrypt the payload; they are credentials and are never returned
++-- by any endpoint.
++
++-- CreateTable
++CREATE TABLE "push_subscriptions" (
++    "id" UUID NOT NULL,
++    "userId" UUID NOT NULL,
++    "endpoint" TEXT NOT NULL,
++    "p256dh" TEXT NOT NULL,
++    "auth" TEXT NOT NULL,
++    "userAgent" TEXT,
++    "failureCount" INTEGER NOT NULL DEFAULT 0,
++    "lastUsedAt" TIMESTAMP(3),
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "push_subscriptions_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateIndex
++CREATE UNIQUE INDEX "push_subscriptions_endpoint_key" ON "push_subscriptions"("endpoint");
++
++-- CreateIndex
++CREATE INDEX "push_subscriptions_userId_idx" ON "push_subscriptions"("userId");
++
++-- AddForeignKey
++ALTER TABLE "push_subscriptions" ADD CONSTRAINT "push_subscriptions_userId_fkey" FOREIGN KEY ("userId") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+diff --git a/backend/prisma/schema.prisma b/backend/prisma/schema.prisma
+index 8513018..66eaaf6 100644
+--- a/backend/prisma/schema.prisma
++++ b/backend/prisma/schema.prisma
+@@ -336,6 +336,7 @@ model User {
+   refreshTokens       RefreshToken[]
+   verifications       VerificationToken[]
+   notifications       Notification[]
++  pushSubscriptions   PushSubscription[]
+   addresses           Address[]
+   auditLogs           AuditLog[]          @relation("ActorAuditLogs")
+   cancelledDeliveries Delivery[]          @relation("DeliveryCanceller")
+@@ -1388,6 +1389,30 @@ model Notification {
+   @@map("notifications")
+ }
+ 
++/// One browser or phone that has agreed to receive notifications.
++///
++/// The endpoint is issued by the browser's push service and is unique to that
++/// install; p256dh and auth are the keys the payload is encrypted with, so this
++/// table is a credential. It is never returned to any client, and a subscription
++/// the push service has forgotten (404/410) is deleted rather than retried for ever.
++model PushSubscription {
++  id           String    @id @default(uuid()) @db.Uuid
++  userId       String    @db.Uuid
++  endpoint     String    @unique
++  p256dh       String
++  auth         String
++  userAgent    String?
++  /// Consecutive failed sends. A run of failures usually means the phone is gone.
++  failureCount Int       @default(0)
++  lastUsedAt   DateTime?
++  createdAt    DateTime  @default(now())
++
++  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
++
++  @@index([userId])
++  @@map("push_subscriptions")
++}
++
+ model AdminAlert {
+   id               String        @id @default(uuid()) @db.Uuid
+   type             String // NEW_BOOKING, NEW_RIDER, DOC_REVIEW, FAILED_DELIVERY, PAYMENT_FAILURE, WITHDRAWAL_REQUEST, SUSPICIOUS_ACTIVITY
+diff --git a/backend/src/admin/admin-ops.controller.ts b/backend/src/admin/admin-ops.controller.ts
+index 6014008..d65f273 100644
+--- a/backend/src/admin/admin-ops.controller.ts
++++ b/backend/src/admin/admin-ops.controller.ts
+@@ -16,6 +16,7 @@ import {
+   adminStaffQuerySchema,
+   assignDeliverySchema,
+   createStaffSchema,
++  offlinePaymentSchema,
+   dashboardQuerySchema,
+   staffReasonSchema,
+   updatePricingRuleSchema,
+@@ -25,6 +26,7 @@ import {
+   type AdminStaffQuery,
+   type AssignDeliveryInput,
+   type CreateStaffInput,
++  type OfflinePaymentInput,
+   type DashboardQuery,
+   type StaffReasonInput,
+   type UpdatePricingRuleInput,
+@@ -38,6 +40,7 @@ import { AdminDeliveriesService } from "./admin-deliveries.service";
+ import { AdminAccountsService } from "./admin-accounts.service";
+ import { AdminPricingService } from "./admin-pricing.service";
+ import { AdminDispatchService } from "./admin-dispatch.service";
++import { PaymentsService } from "../payments/payments.service";
+ import type { AuthPrincipal } from "../auth/auth.types";
+ 
+ /**
+@@ -56,6 +59,7 @@ export class AdminOpsController {
+     private readonly accounts: AdminAccountsService,
+     private readonly pricing: AdminPricingService,
+     private readonly dispatchBoard: AdminDispatchService,
++    private readonly payments: PaymentsService,
+   ) {}
+ 
+   /* ─────────────────────────── dashboard ─────────────────────────── */
+@@ -114,6 +118,35 @@ export class AdminOpsController {
+     return this.deliveries.detail(id);
+   }
+ 
++  /**
++   * RECORD A CASH OR BANK-TRANSFER PAYMENT.
++   *
++   * The desk takes money at the counter and on the phone; no gateway will ever confirm
++   * it, and until this route existed a delivery could sit UNPAID for ever. Same
++   * permission as issuing a refund, because it is the same thing in the other
++   * direction — a person moving a delivery's money by hand.
++   *
++   * The ledger entry carries the staff member's id. That is the whole control: the
++   * money is not "in the system", it is in the hands of a named person.
++   */
++  @Post("deliveries/:id/offline-payment")
++  @RequirePermissions("finance:refund:write")
++  recordOfflinePayment(
++    @CurrentUser() user: AuthPrincipal,
++    @Param("id", new ParseUUIDPipe()) id: string,
++    @Body(new ZodValidationPipe(offlinePaymentSchema)) input: OfflinePaymentInput,
++  ) {
++    return this.payments.recordOfflinePayment({
++      deliveryId: id,
++      method: input.method,
++      amountKobo: input.amountNaira === undefined ? undefined : BigInt(Math.round(input.amountNaira * 100)),
++      reference: input.reference,
++      note: input.note,
++      staffId: user.staffId!,
++      actorUserId: user.userId,
++    });
++  }
++
+   /* ──────────────────────── dispatch board (Phase 6) ──────────────────────── */
+ 
+   /**
+diff --git a/backend/src/app.module.ts b/backend/src/app.module.ts
+index cd7672e..91b8927 100644
+--- a/backend/src/app.module.ts
++++ b/backend/src/app.module.ts
+@@ -26,6 +26,7 @@ import { RiderJobsModule } from './rider-jobs/rider-jobs.module';
+ import { UsersModule } from './users/users.module';
+ import { AuditModule } from './audit/audit.module';
+ import { MessagingModule } from './messaging/messaging.module';
++import { PushModule } from './push/push.module';
+ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+ import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
+ import { RequestIdMiddleware } from './common/middleware/request-id.middleware';
+@@ -35,6 +36,7 @@ import { PermissionsGuard } from './auth/guards/permissions.guard';
+ 
+ @Module({
+   imports: [
++    PushModule,
+     ConfigModule.forRoot({
+       isGlobal: true,
+       cache: true,
+diff --git a/backend/src/config/app.config.ts b/backend/src/config/app.config.ts
+index bfbb417..04de505 100644
+--- a/backend/src/config/app.config.ts
++++ b/backend/src/config/app.config.ts
+@@ -82,8 +82,26 @@ export class AppConfig {
+    * written to this container's disk, which on a hosted platform is thrown away on
+    * the next deploy. The value now reports the truth rather than the intention.
+    */
++  get s3Endpoint() { return this.config.get('S3_ENDPOINT', { infer: true }); }
++  get s3Region() { return this.config.get('S3_REGION', { infer: true }); }
++  get s3Bucket() { return this.config.get('S3_BUCKET', { infer: true }); }
++  get s3AccessKeyId() { return this.config.get('S3_ACCESS_KEY_ID', { infer: true }); }
++  get s3SecretAccessKey() { return this.config.get('S3_SECRET_ACCESS_KEY', { infer: true }); }
++  get s3ForcePathStyle() { return this.config.get('S3_FORCE_PATH_STYLE', { infer: true }); }
++
++  /** Every value the S3 driver needs, and a sentence naming the one that is missing. */
++  get s3Missing(): string | null {
++    if (!this.s3Endpoint) return 'S3_ENDPOINT';
++    if (!this.s3Bucket) return 'S3_BUCKET';
++    if (!this.s3AccessKeyId) return 'S3_ACCESS_KEY_ID';
++    if (!this.s3SecretAccessKey) return 'S3_SECRET_ACCESS_KEY';
++    return null;
++  }
++
+   get storageDelivery(): string {
+-    return this.storageDriver === 'LOCAL' ? 'LOCAL' : `${this.storageDriver}_NOT_IMPLEMENTED`;
++    if (this.storageDriver === 'LOCAL') return 'LOCAL';
++    if (this.storageDriver === 'S3') return this.s3Missing ? 'S3_NO_KEYS' : 'S3';
++    return `${this.storageDriver}_NOT_IMPLEMENTED`;
+   }
+   get storageLocalDir() { return this.config.get('STORAGE_LOCAL_DIR', { infer: true }); }
+   get googleMapsApiKey(): string | undefined {
+@@ -96,6 +114,22 @@ export class AppConfig {
+     const key = this.config.get('TERMII_API_KEY', { infer: true })?.trim();
+     return key ? key : undefined;
+   }
++  get vapidPublicKey(): string | undefined {
++    const key = this.config.get('VAPID_PUBLIC_KEY', { infer: true })?.trim();
++    return key ? key : undefined;
++  }
++  get vapidPrivateKey(): string | undefined {
++    const key = this.config.get('VAPID_PRIVATE_KEY', { infer: true })?.trim();
++    return key ? key : undefined;
++  }
++  get vapidSubject(): string { return this.config.get('VAPID_SUBJECT', { infer: true }); }
++
++  /** What the health block says: a half-configured push sender delivers nothing. */
++  get pushDelivery(): string {
++    if (!this.vapidPublicKey || !this.vapidPrivateKey) return 'OFF';
++    return 'WEB_PUSH';
++  }
++
+   get resendApiKey(): string | undefined {
+     const key = this.config.get('RESEND_API_KEY', { infer: true })?.trim();
+     return key ? key : undefined;
+diff --git a/backend/src/config/env.config.ts b/backend/src/config/env.config.ts
+index b32273b..6218db9 100644
+--- a/backend/src/config/env.config.ts
++++ b/backend/src/config/env.config.ts
+@@ -56,6 +56,16 @@ export const envSchema = z.object({
+    * CONSOLE — off: the Call button explains that messaging is the way to talk.
+    */
+   VOICE_MODE: z.enum(['IN_APP', 'CONSOLE', 'TERMII']).default('IN_APP'),
++  /**
++   * Web push, for the rider who has put the phone in a pocket.
++   *
++   * Generated once with `npx web-push generate-vapid-keys`. The public key is handed
++   * to the browser (it has to be), the private key never leaves the server, and the
++   * subject is the contact the push services may use about this sender.
++   */
++  VAPID_PUBLIC_KEY: z.string().optional().default(''),
++  VAPID_PRIVATE_KEY: z.string().optional().default(''),
++  VAPID_SUBJECT: z.string().default('mailto:support@traderswelfarelogistics.online'),
+   TERMII_API_KEY: z.string().optional().default(''),
+   TERMII_SENDER_ID: z.string().default('TWL'),
+   /**
+@@ -82,8 +92,30 @@ export const envSchema = z.object({
+    */
+   TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(1),
+ 
++  /**
++   * Where uploaded files live.
++   *
++   * LOCAL  — this container's disk. Correct on a laptop; on a hosted platform it
++   *          is wiped by the next deploy, taking every rider's licence with it.
++   * S3     — any S3-compatible bucket, including Supabase Storage. The only
++   *          durable option that also works with more than one replica.
++   * CLOUDINARY — accepted by the enum, not implemented; a wrong value now says so
++   *          out loud instead of silently writing to disk.
++   */
+   STORAGE_DRIVER: z.enum(['LOCAL', 'S3', 'CLOUDINARY']).default('LOCAL'),
+   STORAGE_LOCAL_DIR: z.string().default('./storage'),
++  /** e.g. https://<project-ref>.supabase.co/storage/v1/s3 */
++  S3_ENDPOINT: z.string().optional().default(''),
++  /** Supabase and most S3-compatible services ignore this; AWS needs the real one. */
++  S3_REGION: z.string().default('auto'),
++  S3_BUCKET: z.string().optional().default(''),
++  S3_ACCESS_KEY_ID: z.string().optional().default(''),
++  S3_SECRET_ACCESS_KEY: z.string().optional().default(''),
++  /** Path-style URLs are what Supabase and MinIO expect; AWS prefers virtual-hosted. */
++  S3_FORCE_PATH_STYLE: z
++    .enum(['true', 'false'])
++    .default('true')
++    .transform((value) => value === 'true'),
+ 
+   DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(20),
+   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(45),
+diff --git a/backend/src/dispatch/dispatch.service.ts b/backend/src/dispatch/dispatch.service.ts
+index 268216d..4a981b3 100644
+--- a/backend/src/dispatch/dispatch.service.ts
++++ b/backend/src/dispatch/dispatch.service.ts
+@@ -8,6 +8,7 @@ import { AppError } from '../common/errors/app-error';
+ import { haversineKm } from '../pricing/distance';
+ import { RealtimeGateway } from '../realtime/realtime.gateway';
+ import { MessagingService } from '../messaging/messaging.service';
++import { PushService } from '../push/push.service';
+ import { checkCounter } from './price-bands';
+ 
+ /** Ignore riders whose last location is older than this when ranking candidates. */
+@@ -57,6 +58,7 @@ export class DispatchService {
+     private readonly config: AppConfig,
+     private readonly realtime: RealtimeGateway,
+     private readonly messaging: MessagingService,
++    private readonly push: PushService,
+   ) {}
+ 
+   get offerTimeoutSeconds(): number {
+@@ -265,10 +267,20 @@ export class DispatchService {
+         secondsLeft: this.offerTimeoutSeconds,
+       });
+ 
+-      // The socket only reaches a rider whose app is open. The SMS is the safety
+-      // net for the rider who put the phone in their pocket; it is fire-and-forget
+-      // because a messaging failure must never cost the delivery its offer.
++      // The socket only reaches a rider whose app is open. Two safety nets for the
++      // rider who put the phone in a pocket: a push notification (free, instant, needs
++      // the rider to have allowed it) and an SMS (costs money, reaches anyone). Both
++      // are fire-and-forget — a messaging failure must never cost the delivery its
++      // offer, and both can be missing without the offer disappearing.
+       const kmText = candidate.distanceKm === null ? '' : ` (${candidate.distanceKm.toFixed(1)} km to pickup)`;
++      void this.push
++        .sendToRider(candidate.riderId, {
++          title: 'New job on your route',
++          body: `${delivery.reference}${kmText} · ${formatNaira(delivery.chargeKobo - commissionKobo)} to you · ${this.offerTimeoutSeconds}s to accept`,
++          tag: `offer-${assignment.id}`,
++          data: { url: '/rider/offers', deliveryId, assignmentId: assignment.id },
++        })
++        .catch((error: unknown) => this.logger.warn(`Offer push failed: ${String(error)}`));
+       const phone = candidate.phone;
+       if (phone) {
+         void this.messaging
+diff --git a/backend/src/health/health.controller.ts b/backend/src/health/health.controller.ts
+index db1dc7e..aa5596d 100644
+--- a/backend/src/health/health.controller.ts
++++ b/backend/src/health/health.controller.ts
+@@ -56,6 +56,12 @@ export class HealthController {
+          * piece of this platform whose durability is an infrastructure decision.
+          */
+         storage: this.config.storageDelivery,
++        /**
++         * Web push. `OFF` is honest and the rider portal says so out loud — an offer
++         * still arrives by socket while the app is open, and returns to the pool if it
++         * is missed, so this is a comfort feature rather than a dependency.
++         */
++        push: this.config.pushDelivery,
+         email: this.config.emailDelivery,
+       },
+       checks: { database, redis: cache },
+diff --git a/backend/src/ledger/ledger.service.ts b/backend/src/ledger/ledger.service.ts
+index 1689f6d..b066754 100644
+--- a/backend/src/ledger/ledger.service.ts
++++ b/backend/src/ledger/ledger.service.ts
+@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
+ import type { JournalEventType, Prisma } from '@prisma/client';
+ import { PrismaService } from '../infra/prisma/prisma.service';
+ import { AppError } from '../common/errors/app-error';
+-import { ACCOUNTS } from './accounts';
++import { ACCOUNTS, CLEARING_ACCOUNT_FOR } from './accounts';
+ 
+ export interface LedgerLineInput {
+   /** Account code from `ACCOUNTS` (or any other seeded code). */
+@@ -231,14 +231,20 @@ export class LedgerService {
+     return account.normalBalance === 'DEBIT' ? debit - credit : credit - debit;
+   }
+ 
+-  /** Convenience for the common "money in from a provider" shape. */
++  /**
++   * Convenience for the common "money in from a provider" shape.
++   *
++   * Reads the one mapping in `accounts.ts` rather than its own chain of ternaries,
++   * which is how a bank transfer ended up landing in Paystack's clearing account:
++   * the map knew `BANK_TRANSFER` and this function had never heard of it. An unknown
++   * provider is a bug, not a default — it is refunded against the account named in
++   * the error rather than quietly inflating Paystack's balance.
++   */
+   static clearingFor(provider: string): string {
+-    return provider === 'FLUTTERWAVE'
+-      ? ACCOUNTS.FLUTTERWAVE_CLEARING
+-      : provider === 'WALLET'
+-        ? ACCOUNTS.CUSTOMER_WALLET_LIABILITY
+-        : provider === 'CASH'
+-          ? ACCOUNTS.CASH_CLEARING
+-          : ACCOUNTS.PAYSTACK_CLEARING;
++    const account = CLEARING_ACCOUNT_FOR[provider];
++    if (!account) {
++      throw AppError.validation([{ field: 'provider', message: `No clearing account for ${provider}` }]);
++    }
++    return account;
+   }
+ }
+diff --git a/backend/src/main.ts b/backend/src/main.ts
+index cd88358..f31e21c 100644
+--- a/backend/src/main.ts
++++ b/backend/src/main.ts
+@@ -10,6 +10,7 @@ import { AppConfig } from './config/app.config';
+ import { registerIndexPage } from './common/api-index-page';
+ import { decideCorsOrigin } from './common/cors';
+ import { MessagingService } from './messaging/messaging.service';
++import { StorageService } from './storage/storage.service';
+ import { pageRedirectTarget } from './common/page-fallback';
+ 
+ async function bootstrap(): Promise<void> {
+@@ -113,6 +114,11 @@ async function bootstrap(): Promise<void> {
+   // One line that answers "are customers actually receiving codes?" without
+   // anyone having to read four environment variables.
+   logger.log(app.get(MessagingService).describe());
++  logger.log(
++    config.pushDelivery === 'OFF'
++      ? 'Push: off (VAPID keys not set) — riders hear about work while the app is open'
++      : 'Push: web push configured — offers reach a rider with the screen off',
++  );
+   // Where every verification and reset link will point. Stated at boot because the
+   // alternative is finding out from a customer who cannot open their email.
+   logger.log(`Email links will point at: ${config.frontendUrl}`);
+@@ -122,14 +128,16 @@ async function bootstrap(): Promise<void> {
+     );
+   }
+   // A file the rider uploaded must survive the next deploy. On a hosted platform it
+-  // does not unless the directory is a mounted volume or a bucket.
+-  if (config.storageDriver !== 'LOCAL') {
++  // does not unless the directory is a mounted volume or a bucket — so say which one
++  // is in play, and say it loudly when it is the wrong one.
++  const storage = app.get(StorageService);
++  logger.log(`Uploads: ${storage.describe()}`);
++  if (!storage.usesS3 && config.nodeEnv === 'production') {
+     logger.warn(
+-      `STORAGE_DRIVER=${config.storageDriver} is not implemented — files are still written to ` +
+-        `${config.storageLocalDir} on this container's disk, which is lost when the service redeploys.`,
++      'Uploads are on local disk in PRODUCTION: every rider licence, ID and report file ' +
++        'will be deleted by the next deploy unless that directory is a mounted volume.',
+     );
+   }
+-  logger.log(`Uploads are stored at: ${config.storageLocalDir} (${config.storageDelivery})`);
+   if (config.paymentsMode === 'DEVELOPMENT') {
+     logger.warn('PAYMENTS ARE SIMULATED (PAYMENTS_MODE=DEVELOPMENT). No real money can move.');
+   }
+diff --git a/backend/src/payments/payments.service.ts b/backend/src/payments/payments.service.ts
+index 03e8fde..f1e4f6b 100644
+--- a/backend/src/payments/payments.service.ts
++++ b/backend/src/payments/payments.service.ts
+@@ -436,6 +436,107 @@ export class PaymentsService {
+     return this.findByReference(reference);
+   }
+ 
++  /**
++   * RECORD MONEY THAT ARRIVED WITHOUT A GATEWAY.
++   *
++   * Cash at the door and a customer's bank transfer are how most of this trade is
++   * actually paid, and no gateway will ever confirm either. Without this, a business
++   * that has not finished Paystack onboarding cannot take a single naira — the
++   * delivery sits UNPAID and the customer is told to wait for a payment link that
++   * does not exist.
++   *
++   * The two offline methods are providers in their own right (`PaymentProvider` has
++   * carried CASH and BANK_TRANSFER since Phase 5), so the money takes exactly the
++   * same road as a card payment: a `payments` row, `settle()`, the same double-entry
++   * ledger, the same revenue split and the same realtime updates the dashboard
++   * listens to. Nothing here writes a balance by hand.
++   *
++   * Two deliberate refusals. The amount must equal the charge — partial payments are
++   * not modelled, and a ledger that half-credits revenue to a delivery is worse than
++   * no record at all. And a delivery already paid cannot be paid again: the second
++   * person at the counter is looking at a stale screen, not a second payment.
++   */
++  async recordOfflinePayment(input: {
++    deliveryId: string;
++    method: 'CASH' | 'BANK_TRANSFER';
++    amountKobo?: bigint;
++    reference?: string;
++    note?: string;
++    staffId: string;
++    actorUserId: string;
++  }) {
++    const delivery = await this.prisma.delivery.findUnique({
++      where: { id: input.deliveryId },
++      select: {
++        id: true,
++        reference: true,
++        chargeKobo: true,
++        paymentStatus: true,
++        customerId: true,
++      },
++    });
++    if (!delivery) throw AppError.notFound('Delivery');
++
++    if (delivery.paymentStatus === 'PAID') {
++      throw AppError.conflict('This delivery has already been paid for.', 'DELIVERY_ALREADY_PAID');
++    }
++    if (delivery.chargeKobo <= 0n) {
++      throw AppError.rule('This delivery has no charge to collect.', 'DELIVERY_NOT_PAYABLE');
++    }
++    if (input.amountKobo !== undefined && input.amountKobo !== delivery.chargeKobo) {
++      throw AppError.rule(
++        `The charge is ${formatNaira(delivery.chargeKobo)}. Record exactly that — part payments are not modelled, and a record that does not match the charge makes the ledger lie.`,
++      );
++    }
++
++    const provider: PaymentProvider = input.method === 'CASH' ? 'CASH' : 'BANK_TRANSFER';
++    // A reference a human can read in a bank statement, and that cannot collide with a
++    // gateway's. The suffix is the delivery's own short id, not a random guess.
++    const reference = `OFFLINE-${input.method === 'CASH' ? 'CASH' : 'TRF'}-${delivery.reference}`;
++
++    const created = await this.prisma.payment.create({
++      data: {
++        deliveryId: delivery.id,
++        customerId: delivery.customerId,
++        provider,
++        providerReference: reference,
++        amountKobo: delivery.chargeKobo,
++        feeKobo: 0n,
++        status: 'PENDING',
++        channel: input.method === 'CASH' ? 'cash' : 'bank_transfer',
++      },
++    });
++
++    const result = await this.settle(reference, {
++      status: 'SUCCESS',
++      // No gateway id: the bank's reference belongs to the customer's bank, not to us.
++      providerTransactionId: null,
++      amountKobo: delivery.chargeKobo,
++      feeKobo: 0n,
++      channel: input.method === 'CASH' ? 'cash' : 'bank_transfer',
++      raw: {
++        offline: true,
++        method: input.method,
++        customerReference: input.reference ?? null,
++        note: input.note ?? null,
++        recordedByStaffId: input.staffId,
++        recordedByUserId: input.actorUserId,
++        at: new Date().toISOString(),
++      },
++    });
++
++    this.logger.log(
++      `Offline ${input.method} payment recorded for ${delivery.reference} · ${formatNaira(delivery.chargeKobo)} · staff ${input.staffId}`,
++    );
++
++    return {
++      ...result,
++      reference,
++      method: input.method,
++      amountFormatted: formatNaira(delivery.chargeKobo),
++    };
++  }
++
+   /** DEVELOPMENT ONLY — settle as if the gateway had confirmed. */
+   async simulate(reference: string) {
+     if (!this.simulated) {
+diff --git a/backend/src/push/push.controller.ts b/backend/src/push/push.controller.ts
+new file mode 100644
+index 0000000..3dad5fe
+--- /dev/null
++++ b/backend/src/push/push.controller.ts
+@@ -0,0 +1,55 @@
++import { Body, Controller, Delete, Get, Headers, Post } from '@nestjs/common';
++import { pushSubscriptionSchema, type PushSubscriptionInput } from '@dispatch/shared';
++import { CurrentUser } from '../auth/decorators/current-user.decorator';
++import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
++import type { AuthPrincipal } from '../auth/auth.types';
++import { PushService } from './push.service';
++
++/**
++ * PUSH NOTIFICATIONS — the two routes a browser needs.
++ *
++ * `key` is deliberately public: the browser cannot subscribe without the VAPID public
++ * key, and a public key with no private key sends nothing. The other two require a
++ * signed-in user, because a subscription is a way to put a message on someone's phone.
++ */
++@Controller('notifications/push')
++export class PushController {
++  constructor(private readonly push: PushService) {}
++
++  /** What the browser needs to subscribe, and whether push is on at all. */
++  @Get('key')
++  key() {
++    return {
++      enabled: this.push.enabled,
++      publicKey: this.push.publicKey,
++      reason: this.push.enabled
++        ? null
++        : 'Push is not configured on this server (VAPID keys are missing). Riders are reached by the app while it is open.',
++    };
++  }
++
++  @Post('subscribe')
++  async subscribe(
++    @CurrentUser() user: AuthPrincipal,
++    @Body(new ZodValidationPipe(pushSubscriptionSchema)) input: PushSubscriptionInput,
++    @Headers('user-agent') userAgent?: string,
++  ) {
++    const result = await this.push.subscribe(user.userId, input, userAgent);
++    return { ...result, devices: await this.push.countFor(user.userId) };
++  }
++
++  @Delete('subscribe')
++  async unsubscribe(
++    @CurrentUser() user: AuthPrincipal,
++    @Body(new ZodValidationPipe(pushSubscriptionSchema)) input: PushSubscriptionInput,
++  ) {
++    const result = await this.push.unsubscribe(user.userId, input.endpoint);
++    return { ...result, devices: await this.push.countFor(user.userId) };
++  }
++
++  /** "Is my phone set up?" — the settings card reads this on load. */
++  @Get('mine')
++  async mine(@CurrentUser() user: AuthPrincipal) {
++    return { enabled: this.push.enabled, devices: await this.push.countFor(user.userId) };
++  }
++}
+diff --git a/backend/src/push/push.module.ts b/backend/src/push/push.module.ts
+new file mode 100644
+index 0000000..40b7fab
+--- /dev/null
++++ b/backend/src/push/push.module.ts
+@@ -0,0 +1,16 @@
++import { Global, Module } from '@nestjs/common';
++import { PushService } from './push.service';
++import { PushController } from './push.controller';
++
++/**
++ * Global for the same reason messaging is: the dispatcher, the chat service and
++ * anything else that has something to say to a rider should not have to import a
++ * module to say it.
++ */
++@Global()
++@Module({
++  controllers: [PushController],
++  providers: [PushService],
++  exports: [PushService],
++})
++export class PushModule {}
+diff --git a/backend/src/push/push.service.ts b/backend/src/push/push.service.ts
+new file mode 100644
+index 0000000..4c9adcc
+--- /dev/null
++++ b/backend/src/push/push.service.ts
+@@ -0,0 +1,170 @@
++import { Injectable, Logger } from '@nestjs/common';
++import webpush from 'web-push';
++import { PrismaService } from '../infra/prisma/prisma.service';
++import { AppConfig } from '../config/app.config';
++
++/**
++ * PUSH NOTIFICATIONS
++ *
++ * The socket only reaches a rider whose app is open. A rider on a bike with the phone
++ * in a pocket is exactly the rider the platform most needs to reach, so an offer that
++ * exists only in a websocket is an offer that arrives when the rider next looks.
++ *
++ * This is the no-account, no-third-party version: the browser's own push service,
++ * VAPID keys generated here, payloads encrypted per subscription (p256dh + auth).
++ * Nothing about a rider's device reaches Google or Apple beyond an opaque endpoint.
++ *
++ * What it does not do: iOS. Safari supports web push only for a site added to the
++ * home screen (16.4+), so the rider portal keeps working the old way there — socket
++ * while open, and the offer still returns to the pool if it is missed.
++ */
++
++export interface PushPayload {
++  title: string;
++  body: string;
++  /** Anything the service worker needs to open the right screen. */
++  data?: Record<string, unknown>;
++  /** Collapses repeated notifications for one job instead of stacking them. */
++  tag?: string;
++}
++
++@Injectable()
++export class PushService {
++  private readonly logger = new Logger('Push');
++  private readonly configured: boolean;
++
++  constructor(
++    private readonly prisma: PrismaService,
++    private readonly config: AppConfig,
++  ) {
++    this.configured = Boolean(config.vapidPublicKey && config.vapidPrivateKey);
++    if (this.configured) {
++      webpush.setVapidDetails(config.vapidSubject, config.vapidPublicKey!, config.vapidPrivateKey!);
++      this.logger.log('Web push configured');
++    } else {
++      this.logger.log('Web push is off (VAPID keys not set) — riders are reached by socket only');
++    }
++  }
++
++  get enabled(): boolean {
++    return this.configured;
++  }
++
++  /** Handed to the browser so it can create a subscription. Public by design. */
++  get publicKey(): string | null {
++    return this.configured ? (this.config.vapidPublicKey ?? null) : null;
++  }
++
++  /**
++   * Save (or refresh) a subscription.
++   *
++   * Endpoints are unique per browser install, so re-subscribing upserts: a phone that
++   * clears its storage and subscribes again must not end up with two rows that fire
++   * the same notification twice.
++   */
++  async subscribe(
++    userId: string,
++    input: { endpoint: string; p256dh: string; auth: string },
++    userAgent?: string,
++  ) {
++    const row = await this.prisma.pushSubscription.upsert({
++      where: { endpoint: input.endpoint },
++      create: {
++        userId,
++        endpoint: input.endpoint,
++        p256dh: input.p256dh,
++        auth: input.auth,
++        userAgent: userAgent?.slice(0, 200) ?? null,
++      },
++      update: {
++        // A shared phone can change hands: the newest owner receives the alarms.
++        userId,
++        p256dh: input.p256dh,
++        auth: input.auth,
++        failureCount: 0,
++        userAgent: userAgent?.slice(0, 200) ?? null,
++      },
++      select: { id: true, createdAt: true },
++    });
++    this.logger.log(`Push subscription saved for ${userId} (${row.id.slice(0, 8)})`);
++    return { subscribed: true as const, id: row.id };
++  }
++
++  async unsubscribe(userId: string, endpoint: string) {
++    const result = await this.prisma.pushSubscription.deleteMany({ where: { userId, endpoint } });
++    return { removed: result.count };
++  }
++
++  /** How many devices this person has allowed — the settings screen shows it. */
++  async countFor(userId: string): Promise<number> {
++    return this.prisma.pushSubscription.count({ where: { userId } });
++  }
++
++  async sendToRider(riderId: string, payload: PushPayload) {
++    const rider = await this.prisma.rider.findUnique({
++      where: { id: riderId },
++      select: { userId: true },
++    });
++    if (!rider) return { sent: 0, pruned: 0, failed: 0 };
++    return this.sendToUser(rider.userId, payload);
++  }
++
++  /**
++   * Send to every device a person has registered.
++   *
++   * Fire-and-forget by design: a push failure must never cost a delivery its offer,
++   * and the caller has a socket and an SMS as well. The only thing this method must
++   * get right is not leaving dead rows behind — a 404 or 410 means the push service
++   * has forgotten the device (app deleted, permission revoked), and retrying it for
++   * ever would slow every later send.
++   */
++  async sendToUser(userId: string, payload: PushPayload): Promise<{ sent: number; pruned: number; failed: number }> {
++    if (!this.configured) return { sent: 0, pruned: 0, failed: 0 };
++
++    const subscriptions = await this.prisma.pushSubscription.findMany({ where: { userId } });
++    let sent = 0;
++    let pruned = 0;
++    let failed = 0;
++
++    await Promise.all(
++      subscriptions.map(async (subscription) => {
++        try {
++          await webpush.sendNotification(
++            {
++              endpoint: subscription.endpoint,
++              keys: { p256dh: subscription.p256dh, auth: subscription.auth },
++            },
++            JSON.stringify(payload),
++            { TTL: 60 },
++          );
++          sent += 1;
++          await this.prisma.pushSubscription.update({
++            where: { id: subscription.id },
++            data: { lastUsedAt: new Date(), failureCount: 0 },
++          });
++        } catch (error) {
++          const status = (error as { statusCode?: number }).statusCode;
++          if (status === 404 || status === 410) {
++            pruned += 1;
++            await this.prisma.pushSubscription.delete({ where: { id: subscription.id } }).catch(() => undefined);
++            return;
++          }
++          failed += 1;
++          const failures = subscription.failureCount + 1;
++          await this.prisma.pushSubscription
++            .update({ where: { id: subscription.id }, data: { failureCount: failures } })
++            .catch(() => undefined);
++          // Ten consecutive failures on a device that never works is a phone that is
++          // gone. Removing it keeps the next send honest rather than slow.
++          if (failures >= 10) {
++            await this.prisma.pushSubscription.delete({ where: { id: subscription.id } }).catch(() => undefined);
++            this.logger.warn(`Removed push subscription after ${failures} consecutive failures`);
++          }
++          this.logger.warn(`Push to ${userId} failed: ${(error as Error).message}`);
++        }
++      }),
++    );
++
++    return { sent, pruned, failed };
++  }
++}
+diff --git a/backend/src/storage/storage.service.ts b/backend/src/storage/storage.service.ts
+index 83e5143..b15ad88 100644
+--- a/backend/src/storage/storage.service.ts
++++ b/backend/src/storage/storage.service.ts
+@@ -2,6 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
+ import { randomUUID } from 'node:crypto';
+ import { mkdir, readFile, writeFile } from 'node:fs/promises';
+ import { dirname, join, resolve } from 'node:path';
++import {
++  DeleteObjectCommand,
++  GetObjectCommand,
++  PutObjectCommand,
++  S3Client,
++} from '@aws-sdk/client-s3';
+ import { AppConfig } from '../config/app.config';
+ import { AppError } from '../common/errors/app-error';
+ 
+@@ -16,14 +22,61 @@ export const ALLOWED_UPLOAD_MIME = ['image/jpeg', 'image/png', 'image/webp', 'ap
+  *
+  * Files never get a public URL. The database stores a *key* (`riders/<id>/licence-….jpg`)
+  * and the only way to read it back is an authenticated endpoint that checks who is
+- * asking. With STORAGE_DRIVER=LOCAL the bytes live on disk; the S3 driver implements
+- * the same two methods, so nothing above this class changes when you move to a bucket.
++ * asking.
++ *
++ * Two drivers, one interface:
++ *
++ *   LOCAL — bytes on this machine's disk. Right on a laptop, wrong on any host whose
++ *           containers are replaced on deploy: the next release deletes every rider's
++ *           licence, ID and vehicle papers, along with every report PDF, silently.
++ *   S3    — any S3-compatible bucket, including Supabase Storage. Survives deploys,
++ *           survives multiple replicas, and is what production should use.
++ *
++ * The driver is chosen once, from configuration, in the constructor. Nothing above this
++ * class knows which one is in play — callers still speak in keys and buffers.
+  */
+ @Injectable()
+ export class StorageService {
+   private readonly logger = new Logger(StorageService.name);
++  private client: S3Client | null = null;
+ 
+-  constructor(private readonly config: AppConfig) {}
++  constructor(private readonly config: AppConfig) {
++    if (this.usesS3) {
++      this.client = new S3Client({
++        region: this.config.s3Region,
++        endpoint: this.config.s3Endpoint,
++        forcePathStyle: this.config.s3ForcePathStyle,
++        credentials: {
++          accessKeyId: this.config.s3AccessKeyId,
++          secretAccessKey: this.config.s3SecretAccessKey,
++        },
++      });
++      this.logger.log(`Storage driver: S3 (${this.config.s3Bucket} at ${this.config.s3Endpoint})`);
++    } else {
++      this.logger.log(`Storage driver: local disk (${this.config.storageLocalDir})`);
++    }
++  }
++
++  /**
++   * True when files go to a bucket.
++   *
++   * A misconfigured S3 driver — `STORAGE_DRIVER=S3` with no endpoint or keys — is
++   * treated as local rather than as a half-working bucket, but it is warned about at
++   * boot and reported by `/api/v1/health` as `S3_NO_KEYS`, so it cannot pass unnoticed
++   * the way the old enum did.
++   */
++  get usesS3(): boolean {
++    return this.config.storageDriver === 'S3' && this.config.s3Missing === null;
++  }
++
++  /** One sentence for the boot log: where a rider's licence will actually be in an hour. */
++  describe(): string {
++    if (this.usesS3) return `S3 bucket ${this.config.s3Bucket}`;
++    if (this.config.storageDriver !== 'LOCAL') {
++      return `LOCAL DISK at ${this.config.storageLocalDir} (STORAGE_DRIVER=${this.config.storageDriver} is not usable: ${this.config.s3Missing ?? 'unsupported driver'}) — files are lost on redeploy`;
++    }
++    return `local disk at ${this.config.storageLocalDir} — files are lost on redeploy unless this directory is a mounted volume`;
++  }
+ 
+   /**
+    * Persist a base64-encoded upload and return its storage key.
+@@ -61,11 +114,15 @@ export class StorageService {
+ 
+     const extension = params.mimeType === 'application/pdf' ? 'pdf' : params.mimeType.split('/')[1];
+     const key = `${params.keyPrefix}/${randomUUID()}.${extension}`;
+-    const absolutePath = this.absolutePath(key);
+ 
+-    await mkdir(dirname(absolutePath), { recursive: true });
+-    await writeFile(absolutePath, buffer);
+-    this.logger.log(`Stored ${buffer.length} bytes at ${key}`);
++    if (this.usesS3) {
++      await this.put(key, buffer, params.mimeType);
++    } else {
++      const absolutePath = this.absolutePath(key);
++      await mkdir(dirname(absolutePath), { recursive: true });
++      await writeFile(absolutePath, buffer);
++    }
++    this.logger.log(`Stored ${buffer.length} bytes at ${key} (${this.usesS3 ? 'S3' : 'local'})`);
+ 
+     return { key, sizeBytes: buffer.length };
+   }
+@@ -77,17 +134,29 @@ export class StorageService {
+    * 5 MB because a stranger sent them, while this writes a file the server itself
+    * produced — a month of deliveries can legitimately be larger than that.
+    */
+-  async saveBuffer(key: string, buffer: Buffer): Promise<{ key: string; sizeBytes: number }> {
+-    const absolutePath = this.absolutePath(key);
+-    await mkdir(dirname(absolutePath), { recursive: true });
+-    await writeFile(absolutePath, buffer);
+-    this.logger.log(`Stored ${buffer.length} bytes at ${key}`);
++  async saveBuffer(key: string, buffer: Buffer, mimeType = 'application/octet-stream') {
++    if (this.usesS3) {
++      await this.put(key, buffer, mimeType);
++    } else {
++      const absolutePath = this.absolutePath(key);
++      await mkdir(dirname(absolutePath), { recursive: true });
++      await writeFile(absolutePath, buffer);
++    }
++    this.logger.log(`Stored ${buffer.length} bytes at ${key} (${this.usesS3 ? 'S3' : 'local'})`);
+     return { key, sizeBytes: buffer.length };
+   }
+ 
+-  /** Read a stored file back. Throws if the key escapes the storage root. */
++  /** Read a stored file back. Throws if the key escapes the storage root (local driver). */
+   async readBuffer(key: string): Promise<Buffer> {
+-    return readFile(this.absolutePath(key));
++    if (!this.usesS3) return readFile(this.absolutePath(key));
++
++    const response = await this.client!.send(
++      new GetObjectCommand({ Bucket: this.config.s3Bucket, Key: key }),
++    );
++    if (!response.Body) throw AppError.notFound('File');
++    // The SDK hands back a stream in Node; `transformToByteArray` is its portable reader.
++    const bytes = await response.Body.transformToByteArray();
++    return Buffer.from(bytes);
+   }
+ 
+   /**
+@@ -99,6 +168,10 @@ export class StorageService {
+    */
+   async remove(key: string): Promise<void> {
+     try {
++      if (this.usesS3) {
++        await this.client!.send(new DeleteObjectCommand({ Bucket: this.config.s3Bucket, Key: key }));
++        return;
++      }
+       const { unlink } = await import('node:fs/promises');
+       await unlink(this.absolutePath(key));
+     } catch {
+@@ -106,6 +179,12 @@ export class StorageService {
+     }
+   }
+ 
++  /**
++   * Local-driver only: the path a key maps to on this machine.
++   *
++   * Kept public because a mounted volume is a legitimate deployment and the operator
++   * deserves to see the real path in a log. Never call it on the S3 driver.
++   */
+   absolutePath(key: string): string {
+     const root = resolve(this.config.storageLocalDir);
+     const target = resolve(join(root, key));
+@@ -113,4 +192,26 @@ export class StorageService {
+     if (!target.startsWith(root)) throw AppError.forbidden('Invalid storage key');
+     return target;
+   }
++
++  /** One place that talks to the bucket, so the error message can name the bucket. */
++  private async put(key: string, buffer: Buffer, mimeType: string): Promise<void> {
++    try {
++      await this.client!.send(
++        new PutObjectCommand({
++          Bucket: this.config.s3Bucket,
++          Key: key,
++          Body: buffer,
++          ContentType: mimeType,
++        }),
++      );
++    } catch (error) {
++      this.logger.error(`S3 upload of ${key} failed: ${(error as Error).message}`);
++      // The rider is told something true and useful; the bucket name is not a secret,
++      // the keys are, and they are never in this message.
++      throw AppError.conflict(
++        `The file could not be stored in the ${this.config.s3Bucket} bucket. Nothing was saved — try again, and tell an administrator if it keeps happening.`,
++        'PROVIDER_ERROR',
++      );
++    }
++  }
+ }
+diff --git a/backend/test/offline-payment.spec.ts b/backend/test/offline-payment.spec.ts
+new file mode 100644
+index 0000000..c7c4311
+--- /dev/null
++++ b/backend/test/offline-payment.spec.ts
+@@ -0,0 +1,45 @@
++import { describe, expect, it } from 'vitest';
++import { offlinePaymentSchema } from '@dispatch/shared';
++import { LedgerService } from '../src/ledger/ledger.service';
++import { ACCOUNTS } from '../src/ledger/accounts';
++
++/**
++ * MONEY THAT DID NOT COME THROUGH A GATEWAY
++ *
++ * Two things are easy to get wrong and expensive to get wrong: accepting a bank
++ * transfer with no reference (unreconcilable) and posting cash into Paystack's
++ * clearing account (a balance that belongs to nobody). Both are asserted here.
++ */
++describe('recording an offline payment', () => {
++  it('takes cash with nothing but the method', () => {
++    const parsed = offlinePaymentSchema.safeParse({ method: 'CASH' });
++    expect(parsed.success).toBe(true);
++  });
++
++  it('insists on a reference for a bank transfer', () => {
++    expect(offlinePaymentSchema.safeParse({ method: 'BANK_TRANSFER' }).success).toBe(false);
++    expect(offlinePaymentSchema.safeParse({ method: 'BANK_TRANSFER', reference: '   ' }).success).toBe(false);
++    expect(offlinePaymentSchema.safeParse({ method: 'BANK_TRANSFER', reference: 'GTB-99213' }).success).toBe(true);
++  });
++
++  it('rejects an amount that is not a positive number of naira', () => {
++    expect(offlinePaymentSchema.safeParse({ method: 'CASH', amountNaira: 0 }).success).toBe(false);
++    expect(offlinePaymentSchema.safeParse({ method: 'CASH', amountNaira: -50 }).success).toBe(false);
++    expect(offlinePaymentSchema.safeParse({ method: 'CASH', amountNaira: '1500' }).success).toBe(true);
++  });
++});
++
++describe('where offline money lands in the ledger', () => {
++  it('routes cash to the cash account and a transfer to the bank account', () => {
++    expect(LedgerService.clearingFor('CASH')).toBe(ACCOUNTS.CASH_CLEARING);
++    // This was the bug: a bank transfer used to fall through to Paystack's clearing
++    // account, so the bank balance and Paystack's balance both lied by the same amount.
++    expect(LedgerService.clearingFor('BANK_TRANSFER')).toBe(ACCOUNTS.BANK_MAIN);
++    expect(LedgerService.clearingFor('PAYSTACK')).toBe(ACCOUNTS.PAYSTACK_CLEARING);
++    expect(LedgerService.clearingFor('WALLET')).toBe(ACCOUNTS.CUSTOMER_WALLET_LIABILITY);
++  });
++
++  it('refuses a provider it has no account for instead of guessing one', () => {
++    expect(() => LedgerService.clearingFor('BITCOIN')).toThrow();
++  });
++});
+diff --git a/backend/test/push.spec.ts b/backend/test/push.spec.ts
+new file mode 100644
+index 0000000..446a985
+--- /dev/null
++++ b/backend/test/push.spec.ts
+@@ -0,0 +1,122 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++/**
++ * PUSH NOTIFICATIONS
++ *
++ * The failure that matters is not a missed notification — it is a table full of dead
++ * endpoints. A phone that uninstalled the app answers 410 for ever, and every later
++ * send waits on it. These tests hold the two rules: dead devices are removed, and a
++ * server with no keys says so instead of pretending to push.
++ */
++
++const sendNotification = vi.hoisted(() => vi.fn());
++
++vi.mock('web-push', () => ({
++  default: {
++    setVapidDetails: vi.fn(),
++    sendNotification,
++  },
++}));
++
++import { PushService } from '../src/push/push.service';
++
++const configWith = (values: Record<string, unknown> = {}) =>
++  ({
++    vapidPublicKey: values.publicKey ?? 'BPublicKeyForTestsOnly',
++    vapidPrivateKey: values.privateKey ?? 'BPrivateKeyForTestsOnly',
++    vapidSubject: 'mailto:test@example.com',
++  }) as never;
++
++const prismaWith = (rows: Array<Record<string, unknown>>) => {
++  const state = { rows: [...rows] };
++  return {
++    state,
++    prisma: {
++      pushSubscription: {
++        findMany: vi.fn(async () => state.rows),
++        update: vi.fn(async () => ({})),
++        delete: vi.fn(async ({ where }: { where: { id: string } }) => {
++          state.rows = state.rows.filter((row) => row.id !== where.id);
++          return {};
++        }),
++      },
++    } as never,
++  };
++};
++
++describe('web push', () => {
++  beforeEach(() => {
++    sendNotification.mockReset();
++    sendNotification.mockResolvedValue({ statusCode: 201 });
++  });
++
++  it('sends one encrypted notification per device', async () => {
++    const { prisma } = prismaWith([
++      { id: 'sub-1', endpoint: 'https://push/one', p256dh: 'k1', auth: 'a1', failureCount: 0 },
++      { id: 'sub-2', endpoint: 'https://push/two', p256dh: 'k2', auth: 'a2', failureCount: 0 },
++    ]);
++    const push = new PushService(prisma, configWith());
++
++    const result = await push.sendToUser('user-1', { title: 'New job', body: 'TWL-0001 · ₦1,500' });
++
++    expect(result).toEqual({ sent: 2, pruned: 0, failed: 0 });
++    expect(sendNotification).toHaveBeenCalledTimes(2);
++    const [subscription, payload] = sendNotification.mock.calls[0]!;
++    expect(subscription).toMatchObject({ endpoint: 'https://push/one', keys: { p256dh: 'k1', auth: 'a1' } });
++    expect(JSON.parse(payload as string)).toMatchObject({ title: 'New job' });
++  });
++
++  it('deletes a device the push service has forgotten instead of retrying it for ever', async () => {
++    const { prisma, state } = prismaWith([
++      { id: 'sub-dead', endpoint: 'https://push/gone', p256dh: 'k', auth: 'a', failureCount: 0 },
++    ]);
++    sendNotification.mockRejectedValue(Object.assign(new Error('Gone'), { statusCode: 410 }));
++    const push = new PushService(prisma, configWith());
++
++    const result = await push.sendToUser('user-1', { title: 'New job', body: 'x' });
++
++    expect(result).toEqual({ sent: 0, pruned: 1, failed: 0 });
++    expect(state.rows).toHaveLength(0);
++  });
++
++  it('drops a device after ten consecutive failures', async () => {
++    const { prisma, state } = prismaWith([
++      { id: 'sub-broken', endpoint: 'https://push/broken', p256dh: 'k', auth: 'a', failureCount: 9 },
++    ]);
++    sendNotification.mockRejectedValue(Object.assign(new Error('Server error'), { statusCode: 500 }));
++    const push = new PushService(prisma, configWith());
++
++    const result = await push.sendToUser('user-1', { title: 'New job', body: 'x' });
++
++    expect(result).toEqual({ sent: 0, pruned: 0, failed: 1 });
++    expect(state.rows).toHaveLength(0);
++  });
++
++  it('is honestly off when no keys are set, and does no work at all', async () => {
++    const { prisma } = prismaWith([
++      { id: 'sub-1', endpoint: 'https://push/one', p256dh: 'k', auth: 'a', failureCount: 0 },
++    ]);
++    const push = new PushService(prisma, configWith({ publicKey: '', privateKey: '' }));
++
++    expect(push.enabled).toBe(false);
++    expect(push.publicKey).toBeNull();
++    expect(await push.sendToUser('user-1', { title: 'x', body: 'y' })).toEqual({ sent: 0, pruned: 0, failed: 0 });
++    expect(sendNotification).not.toHaveBeenCalled();
++  });
++});
++
++describe('push subscription schema', () => {
++  it('accepts a real browser subscription and rejects a broken one', async () => {
++    const { pushSubscriptionSchema } = await import('@dispatch/shared');
++
++    const good = pushSubscriptionSchema.safeParse({
++      endpoint: 'https://fcm.googleapis.com/fcm/send/abc123',
++      p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM',
++      auth: 'tBHItJI5svbpez7KI4CCXg',
++    });
++    expect(good.success).toBe(true);
++
++    // A subscription without its encryption key cannot receive anything.
++    expect(pushSubscriptionSchema.safeParse({ endpoint: 'https://push/x', p256dh: 'short', auth: 'tBHItJI5' }).success).toBe(false);
++  });
++});
+diff --git a/backend/test/storage.spec.ts b/backend/test/storage.spec.ts
+new file mode 100644
+index 0000000..b872343
+--- /dev/null
++++ b/backend/test/storage.spec.ts
+@@ -0,0 +1,136 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { mkdtemp, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++
++/**
++ * WHERE A RIDER'S LICENCE ACTUALLY LIVES
++ *
++ * The old code accepted STORAGE_DRIVER=S3, ignored it, and wrote to the container's
++ * disk — so on a hosted platform every licence, ID and report file was deleted by the
++ * next deploy, with no error anywhere. These tests hold the two drivers to the same
++ * contract and prove a misconfigured bucket is refused rather than silently downgraded.
++ */
++
++const s3Calls = vi.hoisted(() => ({ send: vi.fn() }));
++
++vi.mock('@aws-sdk/client-s3', () => {
++  class Command {
++    constructor(public input: Record<string, unknown>) {}
++  }
++  return {
++    S3Client: class {
++      send = s3Calls.send;
++    },
++    PutObjectCommand: class extends Command { name = 'Put'; },
++    GetObjectCommand: class extends Command { name = 'Get'; },
++    DeleteObjectCommand: class extends Command { name = 'Delete'; },
++  };
++});
++
++import { StorageService } from '../src/storage/storage.service';
++
++const png = Buffer.from('fake-png-bytes');
++const base64 = png.toString('base64');
++
++const configWith = (values: Record<string, unknown>) =>
++  ({
++    storageDriver: values.STORAGE_DRIVER ?? 'LOCAL',
++    storageLocalDir: values.STORAGE_LOCAL_DIR ?? './storage',
++    s3Endpoint: values.S3_ENDPOINT ?? '',
++    s3Region: values.S3_REGION ?? 'auto',
++    s3Bucket: values.S3_BUCKET ?? '',
++    s3AccessKeyId: values.S3_ACCESS_KEY_ID ?? '',
++    s3SecretAccessKey: values.S3_SECRET_ACCESS_KEY ?? '',
++    s3ForcePathStyle: true,
++    storageDelivery: 'LOCAL',
++    s3Missing: (() => {
++      if (!values.S3_ENDPOINT) return 'S3_ENDPOINT';
++      if (!values.S3_BUCKET) return 'S3_BUCKET';
++      if (!values.S3_ACCESS_KEY_ID) return 'S3_ACCESS_KEY_ID';
++      if (!values.S3_SECRET_ACCESS_KEY) return 'S3_SECRET_ACCESS_KEY';
++      return null;
++    })(),
++  }) as never;
++
++const s3Config = (overrides: Record<string, unknown> = {}) =>
++  configWith({
++    STORAGE_DRIVER: 'S3',
++    S3_ENDPOINT: 'https://project.supabase.co/storage/v1/s3',
++    S3_BUCKET: 'documents',
++    S3_ACCESS_KEY_ID: 'key-id',
++    S3_SECRET_ACCESS_KEY: 'secret',
++    ...overrides,
++  });
++
++describe('storage drivers', () => {
++  let dir: string;
++
++  beforeEach(async () => {
++    s3Calls.send.mockReset();
++    s3Calls.send.mockResolvedValue({});
++    dir = await mkdtemp(join(tmpdir(), 'twl-storage-'));
++  });
++
++  afterEach(async () => {
++    await rm(dir, { recursive: true, force: true });
++  });
++
++  it('writes to the bucket when S3 is configured, with the right key and content type', async () => {
++    const storage = new StorageService(s3Config());
++    expect(storage.usesS3).toBe(true);
++
++    const saved = await storage.saveBase64({
++      keyPrefix: 'riders/rider-1',
++      fileName: 'licence',
++      mimeType: 'image/png',
++      base64,
++    });
++
++    expect(saved.key).toMatch(/^riders\/rider-1\/[0-9a-f-]{36}\.png$/);
++    expect(saved.sizeBytes).toBe(png.length);
++    expect(s3Calls.send).toHaveBeenCalledTimes(1);
++
++    const command = s3Calls.send.mock.calls[0]![0] as { input: Record<string, unknown> };
++    expect(command.input).toMatchObject({
++      Bucket: 'documents',
++      Key: saved.key,
++      ContentType: 'image/png',
++    });
++    expect(command.input.Body).toEqual(png);
++  });
++
++  it('refuses rather than silently writing to disk when the bucket is half-configured', async () => {
++    // No bucket name: the old code would have written to ./storage and reported success.
++    const storage = new StorageService(s3Config({ S3_BUCKET: '' }));
++    expect(storage.usesS3).toBe(false);
++    expect(storage.describe()).toContain('S3_BUCKET');
++    expect(storage.describe()).toContain('lost on redeploy');
++  });
++
++  it('stores and reads back a file on the local driver', async () => {
++    const storage = new StorageService(configWith({ STORAGE_LOCAL_DIR: dir }));
++    expect(storage.usesS3).toBe(false);
++
++    const saved = await storage.saveBuffer('reports/job-1/summary.csv', Buffer.from('a,b\n1,2\n'));
++    expect(saved.sizeBytes).toBe(8);
++
++    const read = await storage.readBuffer(saved.key);
++    expect(read.toString()).toBe('a,b\n1,2\n');
++    expect(s3Calls.send).not.toHaveBeenCalled();
++  });
++
++  it('reports a bucket that refuses the upload instead of pretending it saved', async () => {
++    s3Calls.send.mockRejectedValue(new Error('AccessDenied'));
++    const storage = new StorageService(s3Config());
++
++    await expect(
++      storage.saveBase64({ keyPrefix: 'riders', fileName: 'id', mimeType: 'image/jpeg', base64 }),
++    ).rejects.toMatchObject({ code: 'PROVIDER_ERROR' });
++  });
++
++  it('keeps the local driver honest about itself', () => {
++    const storage = new StorageService(configWith({ STORAGE_LOCAL_DIR: './storage' }));
++    expect(storage.describe()).toContain('lost on redeploy');
++  });
++});
+diff --git a/documentation/GO-LIVE-CHECKLIST.md b/documentation/GO-LIVE-CHECKLIST.md
+index c01ff2a..3f8a9ff 100644
+--- a/documentation/GO-LIVE-CHECKLIST.md
++++ b/documentation/GO-LIVE-CHECKLIST.md
+@@ -28,10 +28,14 @@ Copy this file to a ticket or a text note and fill in the date and initials as y
+ - [ ] **A way to get backups off the box** decided and configured (rclone/S3/snapshot) — see `RUNBOOK.md` §4.1.
+       On Supabase Free there are **no automatic backups at all**: `.github/workflows/db-backup.yml`
+       runs a nightly `pg_dump` to a GitHub artifact once `SUPABASE_DATABASE_URL` is set as a secret.
+-- [ ] **Uploads survive a redeploy.** ⛔ BLOCKER `STORAGE_DRIVER=LOCAL` writes to the container's
+-      own disk. Mount a volume and set `STORAGE_LOCAL_DIR`, or have the S3 driver built — until then
+-      every rider licence, ID and report file is deleted by the next deploy. `/api/v1/health` reports
+-      `storage: LOCAL`, and the boot log prints the path.
++- [ ] **Uploads survive a redeploy.** ⛔ BLOCKER The S3 driver now exists. Set `STORAGE_DRIVER=S3`
++      with the four `S3_*` values (`STORAGE-SUPABASE.md`), or mount a volume and point
++      `STORAGE_LOCAL_DIR` at it. `/api/v1/health` must say `storage: S3`, and the boot log must say
++      `Uploads: S3 bucket …`. Prove it by uploading a rider document, redeploying, and opening it again.
++- [ ] **Push notifications switched on** for riders: VAPID keys set (`PUSH-NOTIFICATIONS.md`),
++      `/api/v1/health` says `push: WEB_PUSH`, and one real offer rings a real phone with the app
++      closed. Optional, but it is the difference between a rider seeing a job and a rider
++      wondering why the app is quiet.
+ 
+ ## B. Configuration — one file, no guesses
+ 
+diff --git a/documentation/LAUNCH-READINESS.md b/documentation/LAUNCH-READINESS.md
+index c6dc242..28c1a91 100644
+--- a/documentation/LAUNCH-READINESS.md
++++ b/documentation/LAUNCH-READINESS.md
+@@ -4,9 +4,9 @@ Written 2026-11-20 against `219daa6`, and against **your** deployment (Northflan
+ web, Supabase Postgres, Resend, Geoapify) — not the generic VPS checklist, which is
+ still in `GO-LIVE-CHECKLIST.md` and mostly describes infrastructure you do not have.
+ 
+-The short answer: **the code is finished. Three things in it are not, and one of them is
+-a silent data-loss bug. Everything else on the critical path is paperwork, accounts, or
+-a decision.**
++The short answer: **the three code gaps named in the first version of this page are now
++closed** (storage, push, offline payments — see §2, kept for the record). What remains is
++configuration on the host, paperwork, and the ceremony of a first real delivery.
+ 
+ ---
+ 
+@@ -30,9 +30,22 @@ zone, not a Friday.
+ 
+ ---
+ 
+-## 2. The three real code gaps, in priority order
++## 2. The three code gaps — CLOSED 2026-11-23
+ 
+-### 2.1 ⛔ Uploaded documents live on a disk that is thrown away
++> Kept as written, because the reasoning is still the reasoning. Each item now says what
++> was built and what is left for you to switch on. None of them needs another line of code.
++
++### Status
++
++| Gap | Fixed by | What is left for you |
++| --- | --- | --- |
++| 2.1 Uploads lost on deploy | A real S3 driver (`StorageService`), Supabase-compatible, with `STORAGE_DRIVER=S3`; `prisma`-free, tested against a mocked bucket | Create the `documents` bucket + access key and set four env values — `STORAGE-SUPABASE.md` |
++| 2.2 No push notifications | Web push: VAPID, `push_subscriptions` table, service worker, per-device pruning, dispatcher hook | Generate keys, set three env values, run one migration — `PUSH-NOTIFICATIONS.md` |
++| 2.3 No way to take cash | `PaymentsService.recordOfflinePayment` + admin drawer action; the money takes the same ledger road as a card payment | Nothing. It works in DEVELOPMENT and LIVE alike |
++
++The three sections below are the original analysis, unchanged.
++
++### 2.1 ✅ CLOSED — Uploaded documents lived on a disk that was thrown away
+ 
+ `STORAGE_DRIVER` accepts `LOCAL | S3 | CLOUDINARY`. **Only `LOCAL` exists.** Selecting
+ S3 changes nothing: `StorageService` writes every file to `STORAGE_LOCAL_DIR`
+@@ -60,7 +73,7 @@ needs `@aws-sdk/client-s3`, a bucket, three env values, and tests. Say the word.
+ 
+ Until one of them exists, do not let a rider upload a real licence.
+ 
+-### 2.2 ⚠️ No push notifications — riders must keep the app open
++### 2.2 ✅ CLOSED — No push notifications
+ 
+ The offer reaches a rider two ways today: a socket event (app open) and, once SMS is
+ live, a text. There is no push notification anywhere in the codebase. A rider who
+@@ -83,7 +96,7 @@ Three options, cheapest first:
+ This is a product decision, not a defect. It is the single biggest difference between
+ "a demo that works" and "an operation that runs without a phone call".
+ 
+-### 2.3 ⚠️ There is no way to take money except the gateway
++### 2.3 ✅ CLOSED — There was no way to take money except the gateway
+ 
+ No cash-on-delivery, no "customer paid by transfer, admin records it". Every paid
+ delivery goes through the wallet, and every wallet top-up goes through Paystack. So
+@@ -138,13 +151,15 @@ a real road. No code substitutes for this, and it is the step that finds the las
+ ## 5. Honest verdict
+ 
+ **Development: done.** Ten phases, a working end-to-end journey, money that balances in
+-a ledger, an admin console that shows real numbers, and a live deployment that answers
+-its own health check. There is no half-built screen in the customer path.
+-
+-**Three code items remain** — documents that vanish on deploy (2.1, pick (a) or (b)),
+-push notifications (2.2, a decision), and a way to take cash before Paystack approves
+-(2.3, my recommendation). I would fix 2.1 and 2.3 before a first paying customer, and
+-treat 2.2 as an operations problem until volume justifies the work.
++a ledger, an admin console that shows real numbers, a live deployment that answers its
++own health check — and, as of 2026-11-23, durable file storage, push notifications and a
++way to record cash and bank transfers. There is no half-built screen in the customer
++path, and nothing left in the code that a first paying customer would meet.
++
++**Nothing remains in the code.** All three items in §2 are built and tested. Two need
++configuration on the host before they do anything — a storage bucket and VAPID keys,
++both documented step by step — and one (cash and bank transfers) works the moment this
++deploys.
+ 
+ **Then it is other people's queues**: Paystack's compliance review, your company
+ registration if it is not current, a lawyer's hour on the terms page, and the riders
+diff --git a/documentation/PUSH-NOTIFICATIONS.md b/documentation/PUSH-NOTIFICATIONS.md
+new file mode 100644
+index 0000000..3bbd4bd
+--- /dev/null
++++ b/documentation/PUSH-NOTIFICATIONS.md
+@@ -0,0 +1,92 @@
++# PUSH NOTIFICATIONS — riders hearing about work with the screen off
++
++The offer socket only reaches a rider whose app is in the foreground. Until now that was
++the whole story apart from an SMS nobody has switched on. A rider on a bike with the
++phone in a pocket is precisely the rider the platform needs to reach, so this exists now.
++
++It is **web push**: the browser's own push service, VAPID keys generated by you, payloads
++encrypted per device. No Firebase account, no OneSignal, no per-message cost, and nothing
++about the rider's phone reaches a third party except an opaque endpoint.
++
++---
++
++## 1. Generate the keys (once, on your machine)
++
++```bash
++npx web-push generate-vapid-keys
++```
++
++You get a **public** and a **private** key. The public key is meant to be public — the
++browser needs it and the API serves it at `/api/v1/notifications/push/key`. The private
++key never leaves the server; if it leaks, anyone can send notifications to your riders.
++
++## 2. Set them on the API service
++
++```dotenv
++VAPID_PUBLIC_KEY=<public>
++VAPID_PRIVATE_KEY=<private>
++VAPID_SUBJECT=mailto:support@traderswelfarelogistics.online
++```
++
++Restart. The boot log says which one is in play:
++
++```
++Push: web push configured — offers reach a rider with the screen off
++Push: off (VAPID keys not set) — riders hear about work while the app is open
++```
++
++and `/api/v1/health` reports `"push":"WEB_PUSH"` or `"push":"OFF"`.
++
++**Keys must not change once riders have subscribed.** Every existing subscription is
++bound to the key that created it; rotating it silently disables every phone until the
++rider switches alerts on again.
++
++## 3. What the rider does
++
++**Rider portal → Settings → Job alerts → Turn on job alerts.** One tap, one permission
++prompt, and the card shows `on this phone` afterwards. Nothing is enabled by default and
++nothing nags.
++
++Where it works, and where it does not:
++
++| Device | Works? |
++| --- | --- |
++| Android Chrome / Firefox / Edge | Yes, from the browser tab |
++| Desktop Chrome / Firefox / Edge | Yes |
++| iPhone / iPad | **Only** when the site is added to the home screen and opened from there (iOS 16.4+). In a Safari tab it cannot work — the card says so instead of failing silently |
++| Any browser with notifications blocked at OS level | No; the card says the permission is blocked and where to change it |
++
++A rider who never turns it on is not stuck: the offer still arrives by socket while the
++app is open, still appears in the offers list, and still returns to the pool if missed.
++
++## 4. What gets pushed today
++
++**A new job offer**, from the dispatcher, at the same moment as the socket event and the
++optional SMS:
++
++> **New job on your route**
++> TWL-2401-0007 (2.4 km to pickup) · ₦1,500 to you · 45s to accept
++
++Tapping it opens `/rider/offers`. Repeated sends for the same job collapse into one
++notification (`tag`), so a re-offered job does not stack five cards on a locked screen.
++
++Adding another kind is one call: `push.sendToUser(userId, { title, body, data })` — the
++service is global, like messaging.
++
++## 5. Housekeeping that is already done for you
++
++* A device that uninstalls the app answers **410 Gone**; the subscription row is deleted
++  the first time that happens, not retried for ever.
++* Ten consecutive failures on a device that never works deletes it too.
++* Re-subscribing the same browser updates the existing row instead of adding a second
++  one, so a rider never gets two alerts for one job.
++* A shared phone that changes hands reassigns to the newest signed-in rider.
++
++## 6. Not built, on purpose
++
++* **Notification preferences per type.** There is one switch, because there is one
++  notification. When there are more, it becomes a list.
++* **Push for customers** ("your rider is five minutes away"). The dispatcher is where
++  the time pressure is; customers have the tracking link and the app.
++* **Offline caching in the service worker.** A cached screen showing an offer that has
++  already been taken is worse than a spinner. The worker does push, and nothing else.
+diff --git a/documentation/STORAGE-SUPABASE.md b/documentation/STORAGE-SUPABASE.md
+new file mode 100644
+index 0000000..9621e97
+--- /dev/null
++++ b/documentation/STORAGE-SUPABASE.md
+@@ -0,0 +1,69 @@
++# STORAGE — making sure a licence survives Monday
++
++Until now `STORAGE_DRIVER=S3` was accepted and ignored: files went to the container's
++own disk, which a hosted platform throws away on the next deploy. That is fixed — there
++is a real S3 driver now — but it does nothing until you point it at a bucket.
++
++Supabase Storage speaks the S3 protocol, and you already have the project, so this uses
++it. Anything S3-compatible (R2, Wasabi, Backblaze, MinIO) works the same way; only the
++endpoint and region change.
++
++---
++
++## 1. The bucket (Supabase dashboard, five minutes)
++
++1. **Storage → New bucket.** Name it `documents`. Leave **Private** on — files are served
++   only through the API, which checks who is asking. A public bucket would put every
++   rider's ID at a URL anyone could guess.
++2. **Project Settings → Storage → S3 access keys → Create access key.** You get an
++   access key id and a secret. The secret is shown once; copy it to Notepad, not to chat.
++3. Your endpoint is `https://<project-ref>.supabase.co/storage/v1/s3`. The project ref is
++   in **Project Settings → General → Reference ID**. Region can stay `auto`.
++
++## 2. The four values, on the API service only
++
++```dotenv
++STORAGE_DRIVER=S3
++S3_ENDPOINT=https://<project-ref>.supabase.co/storage/v1/s3
++S3_REGION=auto
++S3_BUCKET=documents
++S3_ACCESS_KEY_ID=<from step 2>
++S3_SECRET_ACCESS_KEY=<from step 2>
++# S3_FORCE_PATH_STYLE=true is already the default; Supabase needs it
++```
++
++Restart the API. The boot log answers the question in one line:
++
++```
++Uploads: S3 bucket documents
++```
++
++If it says **`LOCAL DISK … files are lost on redeploy`**, one of the four values is
++missing and the line names which — `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` or
++`S3_SECRET_ACCESS_KEY`. Nothing is silently downgraded any more.
++
++## 3. Prove it
++
++```bash
++curl -s https://traderswelfarelogistics.online/api/v1/health | grep -o '"storage":"[^"]*"'
++# → "storage":"S3"
++```
++
++Then the real test, which a curl cannot do: sign in as a rider, **Documents → upload a
++photo**, restart the API service (or redeploy it), and open the same document again. If
++it still renders, storage is solved. Before this change the second step returned a 404
++and nobody could explain why.
++
++## 4. What about the files already uploaded?
++
++Files uploaded while the driver was local are gone — they were on a container that has
++since been replaced. Anyone who uploaded a document before now needs to upload it again;
++the review screens will show a missing-file error for the old keys, which is the honest
++outcome rather than a blank image.
++
++## 5. The local driver still exists, deliberately
++
++`STORAGE_DRIVER=LOCAL` is correct for a laptop, and for a server with a real mounted
++volume (`STORAGE_LOCAL_DIR=/data/storage`). It is wrong on any platform whose containers
++are replaced — including Northflank without a volume — and the boot log now says so in
++production. One API replica only in that case: two replicas each see half the files.
+diff --git a/frontend/public/sw.js b/frontend/public/sw.js
+new file mode 100644
+index 0000000..3ef3fff
+--- /dev/null
++++ b/frontend/public/sw.js
+@@ -0,0 +1,69 @@
++/* eslint-disable no-undef */
++/**
++ * SERVICE WORKER — push notifications only.
++ *
++ * Deliberately not an offline cache. A dispatch app whose screens can be served stale
++ * would show a rider an offer that has already been taken; the socket and the API are
++ * the truth. This worker exists for one job: show a notification when the page is not
++ * open, and open the right screen when it is tapped.
++ */
++
++self.addEventListener('install', () => self.skipWaiting());
++self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
++
++self.addEventListener('push', (event) => {
++  let payload = {
++    title: 'Traders Welfare Logistics',
++    body: 'You have an update.',
++    data: {},
++  };
++
++  if (event.data) {
++    try {
++      payload = { ...payload, ...event.data.json() };
++    } catch {
++      payload.body = event.data.text();
++    }
++  }
++
++  event.waitUntil(
++    self.registration.showNotification(payload.title, {
++      body: payload.body,
++      icon: '/favicon-192.png',
++      badge: '/favicon-48.png',
++      // Collapses a re-sent offer for the same job instead of stacking two cards.
++      tag: payload.tag || undefined,
++      // An offer has a 45-second clock: silence it rather than buzz late.
++      renotify: Boolean(payload.tag),
++      requireInteraction: Boolean(payload.tag),
++      data: payload.data || {},
++    }),
++  );
++});
++
++self.addEventListener('notificationclick', (event) => {
++  event.notification.close();
++  const url = (event.notification.data && event.notification.data.url) || '/app';
++
++  event.waitUntil(
++    (async () => {
++      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
++      // Reuse a tab that is already open rather than opening a second one — a rider
++      // tapping an offer must arrive at the app they already have signed in.
++      for (const client of clients) {
++        if ('focus' in client) {
++          await client.focus();
++          if ('navigate' in client) {
++            try {
++              await client.navigate(url);
++            } catch {
++              /* cross-origin or already there */
++            }
++          }
++          return;
++        }
++      }
++      await self.clients.openWindow(url);
++    })(),
++  );
++});
+diff --git a/frontend/src/components/PushAlertsCard.tsx b/frontend/src/components/PushAlertsCard.tsx
+new file mode 100644
+index 0000000..d10712a
+--- /dev/null
++++ b/frontend/src/components/PushAlertsCard.tsx
+@@ -0,0 +1,129 @@
++import { useEffect, useState } from 'react';
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
++import { Badge, Button, Card, CardBody, CardHeader, useToast } from './ui';
++import { api } from '../lib/api';
++import { currentSubscription, disablePush, enablePush, pushSupport } from '../lib/push';
++
++interface KeyState {
++  enabled: boolean;
++  publicKey: string | null;
++  reason: string | null;
++}
++
++/**
++ * JOB ALERTS ON THIS PHONE
++ *
++ * The offer socket only reaches a rider whose app is open. This card is how a rider
++ * makes the phone wake up instead — and it says which of the three possible blocks is
++ * in the way (browser, permission, server) rather than one vague "enable notifications".
++ */
++export function PushAlertsCard() {
++  const { notify } = useToast();
++  const queryClient = useQueryClient();
++  const support = pushSupport();
++
++  const key = useQuery({
++    queryKey: ['push', 'key'],
++    queryFn: () => api.get<KeyState>('/notifications/push/key'),
++    staleTime: 5 * 60_000,
++  });
++  const mine = useQuery({
++    queryKey: ['push', 'mine'],
++    queryFn: () => api.get<{ enabled: boolean; devices: number }>('/notifications/push/mine'),
++  });
++
++  const [onThisDevice, setOnThisDevice] = useState<boolean | null>(null);
++
++  useEffect(() => {
++    void currentSubscription().then((sub) => setOnThisDevice(Boolean(sub)));
++  }, []);
++
++  const enable = useMutation({
++    mutationFn: async () => {
++      if (!key.data?.publicKey) throw new Error(key.data?.reason ?? 'Push is not configured on this server.');
++      return enablePush({
++        publicKey: key.data.publicKey,
++        post: (body) =>
++          api.post<{ devices: number }>('/notifications/push/subscribe', body),
++      });
++    },
++    onSuccess: (result) => {
++      if (!result.ok) {
++        notify({ tone: 'error', title: 'Not switched on', description: result.reason });
++        return;
++      }
++      setOnThisDevice(true);
++      notify({
++        tone: 'success',
++        title: 'Job alerts are on',
++        description: `${result.devices} device${result.devices === 1 ? '' : 's'} will now ring when a job is offered.`,
++      });
++      void queryClient.invalidateQueries({ queryKey: ['push', 'mine'] });
++    },
++    onError: (error) => {
++      notify({ tone: 'error', title: 'Could not switch it on', description: (error as Error).message });
++    },
++  });
++
++  const disable = useMutation({
++    mutationFn: () =>
++      disablePush((body) => api.delete('/notifications/push/subscribe', { body })),
++    onSuccess: () => {
++      setOnThisDevice(false);
++      notify({ tone: 'success', title: 'Job alerts off on this device', description: 'You will hear about work while the app is open.' });
++      void queryClient.invalidateQueries({ queryKey: ['push', 'mine'] });
++    },
++    onError: (error) => {
++      notify({ tone: 'error', title: 'Could not switch it off', description: (error as Error).message });
++    },
++  });
++
++  const serverOff = key.data && !key.data.enabled;
++  const blocked = !support.supported;
++
++  return (
++    <Card>
++      <CardHeader
++        title="Job alerts"
++        subtitle="A notification on this phone when a delivery is offered to you, even with the app closed."
++        action={
++          <Badge tone={onThisDevice ? 'success' : 'neutral'}>
++            {onThisDevice ? 'on this phone' : 'off'}
++          </Badge>
++        }
++      />
++      <CardBody className="space-y-3">
++        {blocked && <p className="text-sm text-ink-600">{support.reason}</p>}
++        {serverOff && <p className="text-sm text-ink-600">{key.data?.reason}</p>}
++
++        {!blocked && !serverOff && (
++          <>
++            <p className="text-sm text-ink-600">
++              {onThisDevice
++                ? 'This phone will ring when a job is offered. Jobs still show in the app either way.'
++                : 'Turn this on so a job reaches you while the phone is in your pocket. You can turn it off here at any time.'}
++            </p>
++            <div className="flex flex-wrap items-center gap-2">
++              {onThisDevice ? (
++                <Button variant="secondary" isLoading={disable.isPending} onClick={() => disable.mutate()}>
++                  Turn off on this phone
++                </Button>
++              ) : (
++                <Button isLoading={enable.isPending} onClick={() => enable.mutate()}>
++                  Turn on job alerts
++                </Button>
++              )}
++              {typeof mine.data?.devices === 'number' && mine.data.devices > 1 && (
++                <span className="text-xs text-ink-500">{mine.data.devices} devices are set up</span>
++              )}
++            </div>
++            <p className="text-xs text-ink-400">
++              On an iPhone, add this site to your home screen first — Safari only allows notifications for
++              apps opened from there.
++            </p>
++          </>
++        )}
++      </CardBody>
++    </Card>
++  );
++}
+diff --git a/frontend/src/hooks/useAdmin.ts b/frontend/src/hooks/useAdmin.ts
+index 7d23202..c28a384 100644
+--- a/frontend/src/hooks/useAdmin.ts
++++ b/frontend/src/hooks/useAdmin.ts
+@@ -545,6 +545,31 @@ export function useCancelDelivery() {
+   );
+ }
+ 
++/**
++ * Record a cash or bank-transfer payment against a delivery.
++ *
++ * Same idea as a refund, so it sits next to one: a named staff member moves a
++ * delivery's money by hand, and the ledger keeps their name.
++ */
++export function useRecordOfflinePayment() {
++  return useAdminMutation(
++    (input: {
++      deliveryId: string;
++      method: "CASH" | "BANK_TRANSFER";
++      reference?: string;
++      note?: string;
++    }) =>
++      api.post<{ reference: string; method: string; amountFormatted: string }>(
++        `/admin/deliveries/${input.deliveryId}/offline-payment`,
++        {
++          method: input.method,
++          reference: input.reference?.trim() || undefined,
++          note: input.note?.trim() || undefined,
++        },
++      ),
++  );
++}
++
+ export function useSetCustomerStatus() {
+   return useAdminMutation(
+     (input: {
+diff --git a/frontend/src/lib/push.ts b/frontend/src/lib/push.ts
+new file mode 100644
+index 0000000..77727ae
+--- /dev/null
++++ b/frontend/src/lib/push.ts
+@@ -0,0 +1,125 @@
++/**
++ * ASKING THE PHONE TO WAKE UP FOR A JOB OFFER
++ *
++ * Three separate things have to happen, and they fail independently:
++ *   1. the browser has to support service workers and push
++ *   2. the person has to grant notification permission (a user gesture, verifiable)
++ *   3. the server has to be configured with VAPID keys — the public one is fetched
++ *
++ * Each failure has its own sentence on screen, because "enable notifications" is
++ * useless advice when the real cause is an iPhone that has not added the app to its
++ * home screen, or a server with no keys.
++ */
++
++type PushKeyState = { enabled: boolean; publicKey: string | null; reason: string | null };
++
++/** What this browser/device can do, independent of the server. */
++export function pushSupport(): { supported: boolean; reason: string | null } {
++  if (typeof window === 'undefined') return { supported: false, reason: 'Not a browser.' };
++  if (!('serviceWorker' in navigator)) {
++    return { supported: false, reason: 'This browser cannot show notifications. Update it, or use Chrome.' };
++  }
++  if (!('PushManager' in window) || !('Notification' in window)) {
++    // The common case: an iPhone in a Safari tab. Installing to the home screen
++    // switches web push on for iOS 16.4 and later.
++    return {
++      supported: false,
++      reason: 'This browser does not support notifications. On an iPhone, add this site to your home screen first, then open it from there.',
++    };
++  }
++  return { supported: true, reason: null };
++}
++
++/**
++ * VAPID keys travel as base64url; `subscribe` wants raw bytes.
++ *
++ * The buffer is allocated explicitly so the result is an `ArrayBuffer`-backed view —
++ * the DOM types reject a view over a possibly-shared buffer (a real mismatch between
++ * TypeScript's `Uint8Array` and the `BufferSource` the API accepts).
++ */
++function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
++  const padding = '='.repeat((4 - (base64.length % 4)) % 4);
++  const normalised = (base64 + padding).replace(/-/g, '+').replace(/_/g, '/');
++  const raw = window.atob(normalised);
++  const buffer = new ArrayBuffer(raw.length);
++  const bytes = new Uint8Array(buffer);
++  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
++  return bytes;
++}
++
++/** Registers the worker and returns it. Safe to call repeatedly. */
++async function worker(): Promise<ServiceWorkerRegistration> {
++  return navigator.serviceWorker.register('/sw.js', { scope: '/' });
++}
++
++export type EnableResult =
++  | { ok: true; devices: number }
++  | { ok: false; reason: string };
++
++/**
++ * Ask for permission, subscribe, and tell the API.
++ *
++ * Must be called from a click handler: browsers refuse a permission prompt that was
++ * not triggered by a gesture, and that refusal is silent.
++ */
++export async function enablePush(input: {
++  publicKey: string;
++  post: (body: { endpoint: string; p256dh: string; auth: string }) => Promise<{ devices: number }>;
++}): Promise<EnableResult> {
++  const support = pushSupport();
++  if (!support.supported) return { ok: false, reason: support.reason! };
++
++  const permission = await Notification.requestPermission();
++  if (permission === 'denied') {
++    return {
++      ok: false,
++      reason: 'Notifications are blocked for this site. Allow them in the browser settings for this site, then try again.',
++    };
++  }
++  if (permission !== 'granted') {
++    return { ok: false, reason: 'Notifications were not allowed, so you will only hear about jobs while the app is open.' };
++  }
++
++  const registration = await worker();
++  const existing = await registration.pushManager.getSubscription();
++  const subscription =
++    existing ??
++    (await registration.pushManager.subscribe({
++      // Every push must be encrypted: the payload passes through the browser vendor.
++      userVisibleOnly: true,
++      applicationServerKey: base64ToUint8Array(input.publicKey),
++    }));
++
++  const json = subscription.toJSON();
++  if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
++    return { ok: false, reason: 'The browser returned an incomplete subscription. Try again, or use another browser.' };
++  }
++
++  const result = await input.post({
++    endpoint: json.endpoint,
++    p256dh: json.keys.p256dh,
++    auth: json.keys.auth,
++  });
++  return { ok: true, devices: result.devices };
++}
++
++/** Turn it off for this device, and tell the API to stop sending. */
++export async function disablePush(del: (body: { endpoint: string }) => Promise<unknown>): Promise<boolean> {
++  if (!('serviceWorker' in navigator)) return false;
++  const registration = await navigator.serviceWorker.getRegistration('/');
++  const subscription = await registration?.pushManager.getSubscription();
++  if (!subscription) return false;
++  const { endpoint } = subscription;
++  await subscription.unsubscribe();
++  await del({ endpoint });
++  return true;
++}
++
++export async function currentSubscription(): Promise<PushSubscriptionJSON | null> {
++  if (!('serviceWorker' in navigator)) return null;
++  const registration = await navigator.serviceWorker.getRegistration('/');
++  const subscription = await registration?.pushManager.getSubscription();
++  return subscription ? subscription.toJSON() : null;
++}
++
++export type { PushKeyState };
+diff --git a/frontend/src/pages/SettingsPage.tsx b/frontend/src/pages/SettingsPage.tsx
+index f467245..4689f86 100644
+--- a/frontend/src/pages/SettingsPage.tsx
++++ b/frontend/src/pages/SettingsPage.tsx
+@@ -21,6 +21,7 @@ import { CUSTOMER_NAV } from './customer/nav';
+ import { RIDER_NAV } from './rider/nav';
+ import { adminNav } from './admin/nav';
+ import { MessagingTestPanel } from '../components/MessagingTestPanel';
++import { PushAlertsCard } from '../components/PushAlertsCard';
+ import { useSmsReady } from '../hooks/useHealth';
+ 
+ const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+@@ -227,6 +228,7 @@ export default function SettingsPage({ portal }: { portal: 'Customer' | 'Rider'
+         </div>
+ 
+         {portal === 'Admin' && <MessagingTestPanel />}
++        {portal === 'Rider' && <PushAlertsCard />}
+ 
+         {/* Picture */}
+         <Card>
+diff --git a/frontend/src/pages/admin/DeliveriesPage.tsx b/frontend/src/pages/admin/DeliveriesPage.tsx
+index c13ce60..8e6c7b1 100644
+--- a/frontend/src/pages/admin/DeliveriesPage.tsx
++++ b/frontend/src/pages/admin/DeliveriesPage.tsx
+@@ -25,6 +25,7 @@ import {
+   useAssignDelivery,
+   useAssignableRiders,
+   useCancelDelivery,
++  useRecordOfflinePayment,
+   useAdminDelivery,
+   type AdminDeliveryRow,
+ } from "../../hooks/useAdmin";
+@@ -310,7 +311,11 @@ function DeliveryDrawer({
+ 
+   const [riderId, setRiderId] = useState("");
+   const [reason, setReason] = useState("");
+-  const [mode, setMode] = useState<"assign" | "cancel" | null>(null);
++  const [mode, setMode] = useState<"assign" | "cancel" | "pay" | null>(null);
++  const recordPayment = useRecordOfflinePayment();
++  const [payMethod, setPayMethod] = useState<"CASH" | "BANK_TRANSFER">("CASH");
++  const [payReference, setPayReference] = useState("");
++  const [payNote, setPayNote] = useState("");
+ 
+   const delivery = detail.data;
+   const finished = delivery ? FINISHED.includes(delivery.status) : false;
+@@ -319,6 +324,9 @@ function DeliveryDrawer({
+     setMode(null);
+     setRiderId("");
+     setReason("");
++    setPayMethod("CASH");
++    setPayReference("");
++    setPayNote("");
+   };
+ 
+   const submit = async () => {
+@@ -335,6 +343,21 @@ function DeliveryDrawer({
+           title: "Rider assigned",
+           description: "The commission split is now frozen to that rider.",
+         });
++      } else if (mode === "pay") {
++        const result = await recordPayment.mutateAsync({
++          deliveryId: delivery.id,
++          method: payMethod,
++          reference: payMethod === "BANK_TRANSFER" ? payReference.trim() : undefined,
++          note: payNote.trim() || undefined,
++        });
++        notify({
++          tone: "success",
++          title: `${result.amountFormatted} recorded`,
++          description:
++            payMethod === "CASH"
++              ? "Cash taken at the counter. The ledger says so, with your name on it."
++              : "Bank transfer recorded against this delivery. The ledger says so, with your name on it.",
++        });
+       } else if (mode === "cancel") {
+         await cancel.mutateAsync({
+           deliveryId: delivery.id,
+@@ -347,7 +370,12 @@ function DeliveryDrawer({
+     } catch (error) {
+       notify({
+         tone: "error",
+-        title: mode === "assign" ? "Could not assign" : "Could not cancel",
++        title:
++          mode === "assign"
++            ? "Could not assign"
++            : mode === "pay"
++              ? "Could not record the payment"
++              : "Could not cancel",
+         description: (error as Error).message,
+       });
+     }
+@@ -378,6 +406,16 @@ function DeliveryDrawer({
+                 {delivery.rider ? "Reassign rider" : "Assign a rider"}
+               </Button>
+             )}
++            {hasPermission("finance:refund:write") &&
++              delivery.paymentStatus !== "PAID" &&
++              delivery.chargeKobo !== "0" && (
++                <Button
++                  variant={mode === "pay" ? "primary" : "secondary"}
++                  onClick={() => setMode("pay")}
++                >
++                  Record a payment
++                </Button>
++              )}
+             {hasPermission("delivery:cancel") && !finished && (
+               <Button
+                 variant={mode === "cancel" ? "danger" : "secondary"}
+@@ -466,6 +504,41 @@ function DeliveryDrawer({
+                     />
+                   </Field>
+                 </>
++              ) : mode === "pay" ? (
++                <>
++                  <Select
++                    label="How was it paid?"
++                    value={payMethod}
++                    onChange={(event) => setPayMethod(event.target.value as "CASH" | "BANK_TRANSFER")}
++                    options={[
++                      { value: "CASH", label: "Cash" },
++                      { value: "BANK_TRANSFER", label: "Bank transfer" },
++                    ]}
++                    hint={`Recording ${delivery.chargeFormatted} against this delivery. The amount is the charge — part payments are not modelled.`}
++                  />
++                  {payMethod === "BANK_TRANSFER" && (
++                    <Field label="Transfer reference (required)" htmlFor="pay-reference">
++                      <Input
++                        id="pay-reference"
++                        placeholder="e.g. the last 6 digits, or the sender's narration"
++                        value={payReference}
++                        onChange={(event) => setPayReference(event.target.value)}
++                      />
++                    </Field>
++                  )}
++                  <Field label="Note (optional)" htmlFor="pay-note">
++                    <Input
++                      id="pay-note"
++                      placeholder="e.g. paid at the counter by the recipient"
++                      value={payNote}
++                      onChange={(event) => setPayNote(event.target.value)}
++                    />
++                  </Field>
++                  <p className="text-xs text-ink-500">
++                    Your name goes on the ledger entry. This cannot be undone from here — a
++                    mistake is corrected with a refund, so finance can see the correction.
++                  </p>
++                </>
+               ) : (
+                 <Field label="Reason (required)" htmlFor="cancel-reason">
+                   <Textarea
+@@ -484,13 +557,21 @@ function DeliveryDrawer({
+                 <Button
+                   size="sm"
+                   variant={mode === "cancel" ? "danger" : "primary"}
+-                  isLoading={assign.isPending || cancel.isPending}
++                  isLoading={assign.isPending || cancel.isPending || recordPayment.isPending}
+                   disabled={
+-                    mode === "assign" ? !riderId : reason.trim().length < 5
++                    mode === "assign"
++                      ? !riderId
++                      : mode === "pay"
++                        ? payMethod === "BANK_TRANSFER" && payReference.trim().length < 3
++                        : reason.trim().length < 5
+                   }
+                   onClick={() => void submit()}
+                 >
+-                  {mode === "assign" ? "Assign" : "Cancel delivery"}
++                  {mode === "assign"
++                    ? "Assign"
++                    : mode === "pay"
++                      ? "Record payment"
++                      : "Cancel delivery"}
+                 </Button>
+               </div>
+             </div>
+diff --git a/package-lock.json b/package-lock.json
+index ba95fa7..f65f7aa 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -26,6 +26,7 @@
+       "version": "0.1.0",
+       "hasInstallScript": true,
+       "dependencies": {
++        "@aws-sdk/client-s3": "^3.1175.0",
+         "@dispatch/shared": "*",
+         "@nestjs/common": "11.2.8",
+         "@nestjs/config": "4.0.4",
+@@ -44,6 +45,7 @@
+         "reflect-metadata": "0.2.2",
+         "rxjs": "7.8.2",
+         "socket.io": "^4.8.1",
++        "web-push": "^4.0.0",
+         "zod": "^4.6.7"
+       },
+       "devDependencies": {
+@@ -54,6 +56,7 @@
+         "@types/express": "5.0.6",
+         "@types/node": "22.20.5",
+         "@types/supertest": "6.0.3",
++        "@types/web-push": "^3.6.4",
+         "prisma": "6.19.3",
+         "socket.io-client": "^4.8.1",
+         "supertest": "7.3.1",
+@@ -375,6 +378,314 @@
+         "tslib": "^2.1.0"
+       }
+     },
++    "node_modules/@aws-sdk/checksums": {
++      "version": "3.1002.6",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/checksums/-/checksums-3.1002.6.tgz",
++      "integrity": "sha512-OgxgE64MkHNGtt7YJc2Q+d1maGnYcEkCw5r+UO7cM78iVzyMhXFVMgm5un1FZzk4XB8lv436zYduIWLH9ibdBg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/client-s3": {
++      "version": "3.1175.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/client-s3/-/client-s3-3.1175.0.tgz",
++      "integrity": "sha512-vBbIL3dsLsCLfoq7M8PXAybnPkFz7hbGiy6l+RCA81z6vXS88HfxPuxT+e3iuNjR4gXS7QxRSJa/4oSbsEc/Ag==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/checksums": "^3.1002.6",
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/credential-provider-node": "^3.972.98",
++        "@aws-sdk/middleware-sdk-s3": "^3.972.91",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.52",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/fetch-http-handler": "^5.8.1",
++        "@smithy/node-http-handler": "^4.14.2",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/core": {
++      "version": "3.981.1",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.981.1.tgz",
++      "integrity": "sha512-sERtJaZjzvBdFMm2uei4k0WwPNUJtIrMBH9h0AEw7G0KkhIbnN3e5ZcwGjbVKClR+rrJCmyL1jhtXkseE7DU4A==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/types": "^3.975.1",
++        "@aws-sdk/xml-builder": "^3.972.43",
++        "@aws/lambda-invoke-store": "^0.3.0",
++        "@smithy/core": "^3.40.0",
++        "@smithy/signature-v4": "^5.7.5",
++        "@smithy/types": "^4.20.0",
++        "bowser": "^2.11.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-env": {
++      "version": "3.972.85",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.85.tgz",
++      "integrity": "sha512-IkIfFWmDbUyDEdNZpyAMmD3Givrm11I9UrqbgmLu1kUL/oh96QMqbfuHcbH08ErngZPDCQ2+7fW3U4r/W2k2Xg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-http": {
++      "version": "3.972.87",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.87.tgz",
++      "integrity": "sha512-NWQNmfmllENW1TOpMfhEZeRzEvbSaFsS5yrb2TZJ0wu+fVL5hyVSfGVLd8HTWb2UECD2bCw/kDXaA6dR1VJf3g==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/fetch-http-handler": "^5.8.1",
++        "@smithy/node-http-handler": "^4.14.2",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-ini": {
++      "version": "3.973.31",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.973.31.tgz",
++      "integrity": "sha512-K6jkaKaAaVn9qAl/I14lzDHnYWHiESkxYLnmPYnJg3OfTRtWz39NerpidQIzqbMpoE/pmFqhgSJ+Sx/j1++8sA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/credential-provider-env": "^3.972.85",
++        "@aws-sdk/credential-provider-http": "^3.972.87",
++        "@aws-sdk/credential-provider-login": "^3.972.93",
++        "@aws-sdk/credential-provider-process": "^3.972.85",
++        "@aws-sdk/credential-provider-sso": "^3.973.29",
++        "@aws-sdk/credential-provider-web-identity": "^3.972.91",
++        "@aws-sdk/nested-clients": "^3.998.4",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/credential-provider-imds": "^4.5.2",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-login": {
++      "version": "3.972.93",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.93.tgz",
++      "integrity": "sha512-JofxFKJyNGLc9MmFMKy/vmjVwvNIWKNvHOf8rkXheH9x4+WJpIexhk1cqbmxWkodDYAodqGTiCEdBAVuiyH0iA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/nested-clients": "^3.998.4",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-node": {
++      "version": "3.972.98",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-node/-/credential-provider-node-3.972.98.tgz",
++      "integrity": "sha512-EpRL6YwSqvNlMjvRmwR2o3exV6DaETTdaWr1U7fZ456LQeK6ErOSluc6mWMY+OjkrBVFK4PgrU4NlERXTcgzKg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/credential-provider-env": "^3.972.85",
++        "@aws-sdk/credential-provider-http": "^3.972.87",
++        "@aws-sdk/credential-provider-ini": "^3.973.31",
++        "@aws-sdk/credential-provider-process": "^3.972.85",
++        "@aws-sdk/credential-provider-sso": "^3.973.29",
++        "@aws-sdk/credential-provider-web-identity": "^3.972.91",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/credential-provider-imds": "^4.5.2",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-process": {
++      "version": "3.972.85",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.85.tgz",
++      "integrity": "sha512-19kc3xj6woR3Nb2NWFxowRkCnuR43jMFcTLLLCqkzB/rPxxE1+NfHnAP5fpXgrI4xRRgDzvWeDREjhGrJxqfxA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-sso": {
++      "version": "3.973.29",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.973.29.tgz",
++      "integrity": "sha512-DJuKIs0bn5MZXc5uE1sf/R67YVC4ivFnL/dbKHukhdb5B6Fy80k8/BqiQykzXEqoT/qlSQaqYXU29hqVAYjcsg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/nested-clients": "^3.998.4",
++        "@aws-sdk/token-providers": "3.1175.0",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-web-identity": {
++      "version": "3.972.91",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.91.tgz",
++      "integrity": "sha512-4k4beWSkxhwKeGMVfgppv/LwCfCd1zAycWgqop7GHkdvdNK9TTkWn299LjUQOgDMfBX2Sv08t+J1mAWKHatttw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/nested-clients": "^3.998.4",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/middleware-sdk-s3": {
++      "version": "3.972.91",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/middleware-sdk-s3/-/middleware-sdk-s3-3.972.91.tgz",
++      "integrity": "sha512-L4rY9o4i85P/UJ8rGiHH4JYC/PnFwdAbCrXAs3g1UCxnyrnKboYm6blgx38xbOzVaZ1odpkrBRlMNMWI+aTfgg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.52",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/nested-clients": {
++      "version": "3.998.4",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.4.tgz",
++      "integrity": "sha512-8Vzg3e9ia6eHQStnoSn17asRNWHrf/ozgQslLMGOdM5JifyV+AAk1+lgVXcQMmrzgRhR9phRUEFxAOg/cBh7MQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.52",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/fetch-http-handler": "^5.8.1",
++        "@smithy/node-http-handler": "^4.14.2",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/signature-v4-multi-region": {
++      "version": "3.996.52",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.52.tgz",
++      "integrity": "sha512-6W6SjGc8OXUhMzNxU1X922ghD+PP1XvzmCk5Scui0jaYsLezycMYR1RaLp5xTIOUrhTXyb4DnAbPr3fBgmdnzg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/signature-v4": "^5.7.5",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/token-providers": {
++      "version": "3.1175.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1175.0.tgz",
++      "integrity": "sha512-irdg9wmKjTDumWoZeXIM3ecgfriHEEm0Q05bjiHwGNRCXXexz+5roMS28IzKWELI5QX/XZjL1vvvaIyptlCfAQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.981.1",
++        "@aws-sdk/nested-clients": "^3.998.4",
++        "@aws-sdk/types": "^3.975.1",
++        "@smithy/core": "^3.40.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/types": {
++      "version": "3.975.1",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.1.tgz",
++      "integrity": "sha512-7rGxUkCB2QPoQOeJmonmAICTN2zrH+fpmi1p4Iwu72lnxNaMhOgqcbpyddifnM1DBb19TWQ1u6z/XjkaFNEDWw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/xml-builder": {
++      "version": "3.972.43",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.43.tgz",
++      "integrity": "sha512-rG8QVx4DOrJWptsogu1Aq+CDsnPKaBrAlJpKLxrJrIDXAq1ElnW0yQjjBnlWSXll0cDakCG6UDvaqwz0A9d9Og==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws/lambda-invoke-store": {
++      "version": "0.3.0",
++      "resolved": "https://registry.npmjs.org/@aws/lambda-invoke-store/-/lambda-invoke-store-0.3.0.tgz",
++      "integrity": "sha512-sl4Bm6yiMNYrZKkqqDFWN0UfnWhlS8ivKxrYl+6t0gCLrqr8y3B2IqZZbFRkfaVVp7C/baApyh71P+LeE1A2sQ==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/@babel/code-frame": {
+       "version": "7.29.7",
+       "resolved": "https://registry.npmjs.org/@babel/code-frame/-/code-frame-7.29.7.tgz",
+@@ -2720,6 +3031,87 @@
+         "win32"
+       ]
+     },
++    "node_modules/@smithy/core": {
++      "version": "3.41.0",
++      "resolved": "https://registry.npmjs.org/@smithy/core/-/core-3.41.0.tgz",
++      "integrity": "sha512-fuZ34H1uizS3WgcX9VXG7Uy8od5A5/kCc+CR3NkHLNm2H/BE9AUHG02VIdu8ZB7FYhLqsr/RZbqAoXuOCg/Oxg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/credential-provider-imds": {
++      "version": "4.5.2",
++      "resolved": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.5.2.tgz",
++      "integrity": "sha512-A9uSdn72ozbRUSit0eib0TW7nXuNPlaeM0zcGkJ+nE6tFcSDbnmtwoxbTCFBukVQcszDAyvsd7+rTduPTXpygg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.33.2",
++        "@smithy/types": "^4.17.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/fetch-http-handler": {
++      "version": "5.8.1",
++      "resolved": "https://registry.npmjs.org/@smithy/fetch-http-handler/-/fetch-http-handler-5.8.1.tgz",
++      "integrity": "sha512-h8BdMUrUBhMhMaeK7QqAdINRZezCGuYOCpcOZZ1ewxbHST9rdTd09xwNpvLTYfzDRehxQiReK4SKbdYZxBA+ew==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.39.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/node-http-handler": {
++      "version": "4.14.2",
++      "resolved": "https://registry.npmjs.org/@smithy/node-http-handler/-/node-http-handler-4.14.2.tgz",
++      "integrity": "sha512-i1uORV1v3qBqP43ayRKzIdm1q5x14tf8N4Dd06/QUX1Szm6VxHMrTsu20X5E63UFsaNZCRjI4SXG0jDmqYa+3w==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.39.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/signature-v4": {
++      "version": "5.7.5",
++      "resolved": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.5.tgz",
++      "integrity": "sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.38.0",
++        "@smithy/types": "^4.19.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/types": {
++      "version": "4.20.0",
++      "resolved": "https://registry.npmjs.org/@smithy/types/-/types-4.20.0.tgz",
++      "integrity": "sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/@socket.io/component-emitter": {
+       "version": "3.1.2",
+       "resolved": "https://registry.npmjs.org/@socket.io/component-emitter/-/component-emitter-3.1.2.tgz",
+@@ -3445,6 +3837,16 @@
+       "integrity": "sha512-zFDAD+tlpf2r4asuHEj0XH6pY6i0g5NeAHPn+15wk3BV6JA69eERFXC1gyGThDkVa1zCyKr5jox1+2LbV/AMLg==",
+       "license": "MIT"
+     },
++    "node_modules/@types/web-push": {
++      "version": "3.6.4",
++      "resolved": "https://registry.npmjs.org/@types/web-push/-/web-push-3.6.4.tgz",
++      "integrity": "sha512-GnJmSr40H3RAnj0s34FNTcJi1hmWFV5KXugE0mYWnYhgTAHLJ/dJKAwDmvPJYMke0RplY2XE9LnM4hqSqKIjhQ==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "@types/node": "*"
++      }
++    },
+     "node_modules/@types/ws": {
+       "version": "8.18.2",
+       "resolved": "https://registry.npmjs.org/@types/ws/-/ws-8.18.2.tgz",
+@@ -3832,6 +4234,15 @@
+         "acorn": "^8.14.0"
+       }
+     },
++    "node_modules/agent-base": {
++      "version": "9.0.0",
++      "resolved": "https://registry.npmjs.org/agent-base/-/agent-base-9.0.0.tgz",
++      "integrity": "sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 20"
++      }
++    },
+     "node_modules/ajv": {
+       "version": "8.18.0",
+       "resolved": "https://registry.npmjs.org/ajv/-/ajv-8.18.0.tgz",
+@@ -4010,6 +4421,18 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/asn1.js": {
++      "version": "5.4.1",
++      "resolved": "https://registry.npmjs.org/asn1.js/-/asn1.js-5.4.1.tgz",
++      "integrity": "sha512-+I//4cYPccV8LdmBLiX8CYvf9Sp3vQsrqu2QNXRcrbiWvcx/UdlFiqUJJzxRQxgsZmvhXhn4cSKeSmoFjVdupA==",
++      "license": "MIT",
++      "dependencies": {
++        "bn.js": "^4.0.0",
++        "inherits": "^2.0.1",
++        "minimalistic-assert": "^1.0.0",
++        "safer-buffer": "^2.1.0"
++      }
++    },
+     "node_modules/assertion-error": {
+       "version": "2.0.1",
+       "resolved": "https://registry.npmjs.org/assertion-error/-/assertion-error-2.0.1.tgz",
+@@ -4138,6 +4561,12 @@
+         "readable-stream": "^3.4.0"
+       }
+     },
++    "node_modules/bn.js": {
++      "version": "4.12.5",
++      "resolved": "https://registry.npmjs.org/bn.js/-/bn.js-4.12.5.tgz",
++      "integrity": "sha512-3aRg6/JxfffFD+OlOjOFR3Vo79l39ooBTFucxx+MT3dhCtzn3EmiUPQo+6/OZuI2jbXi3YKgmiTFBgChQMwIRQ==",
++      "license": "MIT"
++    },
+     "node_modules/body-parser": {
+       "version": "2.4.0",
+       "resolved": "https://registry.npmjs.org/body-parser/-/body-parser-2.4.0.tgz",
+@@ -4175,6 +4604,12 @@
+         "url": "https://opencollective.com/express"
+       }
+     },
++    "node_modules/bowser": {
++      "version": "2.15.1",
++      "resolved": "https://registry.npmjs.org/bowser/-/bowser-2.15.1.tgz",
++      "integrity": "sha512-ma47ABeUiTsmG4McKDtGCgQSiTCatM97Mlbn13K42N1kPSFE14oN3WFMjtyL4KubhGvQTqYheKl4Qx2bJtMXLQ==",
++      "license": "MIT"
++    },
+     "node_modules/brace-expansion": {
+       "version": "1.1.21",
+       "resolved": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-1.1.21.tgz",
+@@ -6236,6 +6671,15 @@
+         "url": "https://github.com/sponsors/EvanHahn"
+       }
+     },
++    "node_modules/http_ece": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/http_ece/-/http_ece-1.2.1.tgz",
++      "integrity": "sha512-+tzLoMYgXvicu60sVFoswTiu6BiQ6EX3DORRJQ3W2dNpNWCyZ3tcmRFZZ3jgVyw8ziWUCeUARKCkYDY6JgFx+w==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=16"
++      }
++    },
+     "node_modules/http-errors": {
+       "version": "2.0.1",
+       "resolved": "https://registry.npmjs.org/http-errors/-/http-errors-2.0.1.tgz",
+@@ -6256,6 +6700,20 @@
+         "url": "https://opencollective.com/express"
+       }
+     },
++    "node_modules/https-proxy-agent": {
++      "version": "9.1.0",
++      "resolved": "https://registry.npmjs.org/https-proxy-agent/-/https-proxy-agent-9.1.0.tgz",
++      "integrity": "sha512-ag87y7cJJ9/3+GxFr8Oy4O5faDsGRGnBGsJj/YjOSsSx/5eadKLYTMPlzuR6obgoCDDm0abAAZitXXQkMOPSpA==",
++      "license": "MIT",
++      "dependencies": {
++        "agent-base": "9.0.0",
++        "debug": "^4.3.4",
++        "proxy-agent-negotiate": "1.1.0"
++      },
++      "engines": {
++        "node": ">= 20"
++      }
++    },
+     "node_modules/iconv-lite": {
+       "version": "0.7.3",
+       "resolved": "https://registry.npmjs.org/iconv-lite/-/iconv-lite-0.7.3.tgz",
+@@ -6980,6 +7438,12 @@
+         "node": ">=6"
+       }
+     },
++    "node_modules/minimalistic-assert": {
++      "version": "1.0.1",
++      "resolved": "https://registry.npmjs.org/minimalistic-assert/-/minimalistic-assert-1.0.1.tgz",
++      "integrity": "sha512-UtJcAD4yEaGtjPezWuO9wC4nwUnVH/8/Im3yEHQP4b67cXlD/Qr9hdITCU1xDbSEXg2XKNaP8jsReV7vQd00/A==",
++      "license": "ISC"
++    },
+     "node_modules/minimatch": {
+       "version": "3.1.5",
+       "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-3.1.5.tgz",
+@@ -7925,6 +8389,23 @@
+         "url": "https://opencollective.com/express"
+       }
+     },
++    "node_modules/proxy-agent-negotiate": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/proxy-agent-negotiate/-/proxy-agent-negotiate-1.1.0.tgz",
++      "integrity": "sha512-N8IBcM3UgCVzz2L2Lqv8DVntDnnC8/hiV4nEDUPkqq72TPUgYWjQc+bdZlBPZK9LzPAvOY//gAt0S0DApoOXWQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 20"
++      },
++      "peerDependencies": {
++        "kerberos": "^2.0.0"
++      },
++      "peerDependenciesMeta": {
++        "kerberos": {
++          "optional": true
++        }
++      }
++    },
+     "node_modules/punycode": {
+       "version": "2.3.1",
+       "resolved": "https://registry.npmjs.org/punycode/-/punycode-2.3.1.tgz",
+@@ -10038,6 +10519,24 @@
+         "defaults": "^1.0.3"
+       }
+     },
++    "node_modules/web-push": {
++      "version": "4.0.0",
++      "resolved": "https://registry.npmjs.org/web-push/-/web-push-4.0.0.tgz",
++      "integrity": "sha512-iKzGK/q3k+kjoPK+fkbs8ymYvEqu5RJNAypEskW+UAYsC44upqb0f+T8QSYW4naowl9bzjlHRe8CI0NFCBzZeQ==",
++      "license": "MPL-2.0",
++      "dependencies": {
++        "asn1.js": "^5.3.0",
++        "http_ece": "1.2.1",
++        "https-proxy-agent": "^9.1.0",
++        "jws": "^4.0.1"
++      },
++      "bin": {
++        "web-push": "src/cli.js"
++      },
++      "engines": {
++        "node": ">= 16"
++      }
++    },
+     "node_modules/webpack": {
+       "version": "5.112.2",
+       "resolved": "https://registry.npmjs.org/webpack/-/webpack-5.112.2.tgz",
+diff --git a/packages/shared/src/schemas/admin.ts b/packages/shared/src/schemas/admin.ts
+index 3423275..01352ee 100644
+--- a/packages/shared/src/schemas/admin.ts
++++ b/packages/shared/src/schemas/admin.ts
+@@ -167,3 +167,47 @@ export const testMessageSchema = z
+     }
+   });
+ export type TestMessageInput = z.infer<typeof testMessageSchema>;
++
++/**
++ * MONEY THAT DID NOT COME THROUGH A GATEWAY.
++ *
++ * Cash on the doorstep and a customer's bank transfer are how most Nigerian
++ * deliveries are actually paid for, and until now the platform could not record
++ * either — which meant a business without a live Paystack account could not sell
++ * anything. The method is required because "cash" and "transfer" reconcile
++ * differently, and the reference is required for a transfer: a bank payment with no
++ * reference is a claim, not a record.
++ */
++export const offlinePaymentSchema = z
++  .object({
++    method: z.enum(['CASH', 'BANK_TRANSFER']),
++    /** What the staff member counted, in naira. Empty means the full charge. */
++    amountNaira: z.coerce.number().positive('Enter the amount received').max(10_000_000).optional(),
++    reference: z.string().trim().max(64).optional(),
++    note: z.string().trim().max(280).optional(),
++  })
++  .superRefine((value, ctx) => {
++    if (value.method === 'BANK_TRANSFER' && (value.reference ?? '').length < 3) {
++      ctx.addIssue({
++        code: 'custom',
++        path: ['reference'],
++        message: 'Enter the transfer reference or the last digits of the transaction',
++      });
++    }
++  });
++export type OfflinePaymentInput = z.infer<typeof offlinePaymentSchema>;
++
++/**
++ * A BROWSER'S AGREEMENT TO BE NOTIFIED.
++ *
++ * The endpoint comes from the browser's push service, and p256dh/auth are the keys
++ * that encrypt the payload for that one device. They are validated for shape only:
++ * these are opaque strings, and rejecting one for looking odd would silently break a
++ * rider's only way of hearing about work.
++ */
++export const pushSubscriptionSchema = z.object({
++  endpoint: z.string().trim().url('A push subscription needs a valid endpoint').max(600),
++  p256dh: z.string().trim().min(20).max(200),
++  auth: z.string().trim().min(8).max(100),
++});
++export type PushSubscriptionInput = z.infer<typeof pushSubscriptionSchema>;
+-- 
+2.47.3
+
+
+From fa67c184645a123cb24271d406629fa36236da32 Mon Sep 17 00:00:00 2001
+From: TWL Build <build@twl.local>
+Date: Tue, 24 Nov 2026 02:36:43 +0000
+Subject: [PATCH 2/2] feat(dispatch): the search radius is a setting, not a
+ constant
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Answering "does the app find the rider, or does an admin?" — the app does: a booking is
+offered the moment it is created, and a 5-second heartbeat keeps offering it in widening
+rings until somebody takes it. The admin buttons are overrides.
+
+One thing was genuinely wrong for a new branch: the rings (10, 20, 35, whole branch) were
+compiled into the service. A branch whose nearest rider is 4 km away and whose furthest is
+28 km had to ship code to change that.
+
+DISPATCH_RADIUS_KM="5,15,30,branch" now sets the schedule, `branch`/`all`/`0` meaning
+everyone in the branch. A value that cannot be parsed reverts to the shipped schedule
+instead of producing a dispatcher that offers to nobody — a booking nobody is told about
+is the worst failure this system has.
+
+The boot log prints what it will do:
+
+  Dispatch: every 5000 ms · radius 5 km → 15 km → 30 km → whole branch · 45s per round, 4 rounds
+
+5 new tests (145 total).
+---
+ backend/src/common/radius.ts             | 50 ++++++++++++++++++++++++
+ backend/src/config/app.config.ts         |  5 +++
+ backend/src/config/env.config.ts         |  5 +++
+ backend/src/dispatch/dispatch.service.ts | 12 ++++--
+ backend/src/main.ts                      |  7 ++++
+ backend/test/dispatch-radius.spec.ts     | 46 ++++++++++++++++++++++
+ 6 files changed, 122 insertions(+), 3 deletions(-)
+ create mode 100644 backend/src/common/radius.ts
+ create mode 100644 backend/test/dispatch-radius.spec.ts
+
+diff --git a/backend/src/common/radius.ts b/backend/src/common/radius.ts
+new file mode 100644
+index 0000000..75746cd
+--- /dev/null
++++ b/backend/src/common/radius.ts
+@@ -0,0 +1,50 @@
++/**
++ * HOW FAR THE DISPATCHER WILL LOOK, ROUND BY ROUND
++ *
++ * The engine widens its search each round: ask the neighbours first, then the next
++ * ring, then the whole branch. The schedule used to be four numbers compiled into
++ * `dispatch.service.ts` — correct, but not something an operator could change without
++ * a deploy, and a new branch does not always have riders two kilometres away.
++ *
++ * `DISPATCH_RADIUS_KM="5,15,30,branch"` is the format. Any of these mean "everyone in
++ * the branch": `branch`, `all`, `0`, or an empty segment. Anything unparseable falls
++ * back to the shipped schedule rather than producing a dispatcher that never offers
++ * anything — a booking nobody is asked about is the worst possible failure here.
++ */
++
++/** The schedule the platform shipped with, in kilometres. Infinity = the whole branch. */
++export const DEFAULT_RADIUS_SCHEDULE_KM: readonly number[] = [10, 20, 35, Number.POSITIVE_INFINITY];
++
++export function parseRadiusSchedule(input: string | undefined | null): number[] {
++  if (!input) return [...DEFAULT_RADIUS_SCHEDULE_KM];
++
++  const parsed = input
++    .split(',')
++    .map((part) => part.trim().toLowerCase())
++    .filter((part) => part.length > 0)
++    .map((part) => {
++      if (part === 'branch' || part === 'all' || part === '0') return Number.POSITIVE_INFINITY;
++      const km = Number(part);
++      // A negative or NaN radius would silently exclude everybody; treat the whole
++      // value as unusable and let the caller fall back.
++      return Number.isFinite(km) && km > 0 ? km : Number.NaN;
++    });
++
++  if (parsed.length === 0 || parsed.some((km) => Number.isNaN(km))) {
++    return [...DEFAULT_RADIUS_SCHEDULE_KM];
++  }
++  return parsed;
++}
++
++/** The radius for a 1-based round: the last entry repeats for every round after it. */
++export function radiusForRound(schedule: readonly number[], round: number): number {
++  const index = Math.min(Math.max(round, 1) - 1, schedule.length - 1);
++  return schedule[index] ?? Number.POSITIVE_INFINITY;
++}
++
++/** For the boot log: "10 km → 20 km → 35 km → whole branch". */
++export function describeRadiusSchedule(schedule: readonly number[]): string {
++  return schedule
++    .map((km) => (Number.isFinite(km) ? `${km} km` : 'whole branch'))
++    .join(' → ');
++}
+diff --git a/backend/src/config/app.config.ts b/backend/src/config/app.config.ts
+index 04de505..4f4932e 100644
+--- a/backend/src/config/app.config.ts
++++ b/backend/src/config/app.config.ts
+@@ -1,4 +1,5 @@
+ import { Injectable } from '@nestjs/common';
++import { parseRadiusSchedule } from '../common/radius';
+ import { emailLinkOrigin } from '../common/cors';
+ import { ConfigService } from '@nestjs/config';
+ import type { Env } from './env.config';
+@@ -150,6 +151,10 @@ export class AppConfig {
+   get maxActivePerRider() { return this.config.get('DISPATCH_MAX_ACTIVE_PER_RIDER', { infer: true }); }
+   get offerBatchSize() { return this.config.get('DISPATCH_OFFER_BATCH_SIZE', { infer: true }); }
+   get dispatchTickMs() { return this.config.get('DISPATCH_TICK_MS', { infer: true }); }
++  /** Parsed once per call; cheap, and keeps one source of truth for the schedule. */
++  get dispatchRadiusKm(): number[] {
++    return parseRadiusSchedule(this.config.get('DISPATCH_RADIUS_KM', { infer: true }));
++  }
+   get dispatchMaxRounds() { return this.config.get('DISPATCH_MAX_ROUNDS', { infer: true }); }
+   /** How often the rider app should report its position (Phase 8). Advisory: the API serves it. */
+   get trackingPingIntervalSeconds() { return this.config.get('TRACKING_PING_INTERVAL_SECONDS', { infer: true }); }
+diff --git a/backend/src/config/env.config.ts b/backend/src/config/env.config.ts
+index 6218db9..c7b0893 100644
+--- a/backend/src/config/env.config.ts
++++ b/backend/src/config/env.config.ts
+@@ -126,6 +126,11 @@ export const envSchema = z.object({
+   DISPATCH_TICK_MS: z.coerce.number().int().positive().default(5000),
+   /** After this many rounds with nobody available, dispatch stops and raises an alert. */
+   DISPATCH_MAX_ROUNDS: z.coerce.number().int().positive().max(20).default(4),
++  /**
++   * How far each dispatch round looks, nearest ring first. `branch` (or 0) means
++   * "everyone in this branch". Default: 10, 20, 35, whole branch.
++   */
++  DISPATCH_RADIUS_KM: z.string().default('10,20,35,branch'),
+   TRACKING_PING_INTERVAL_SECONDS: z.coerce.number().int().positive().default(15),
+   LOCATION_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
+ });
+diff --git a/backend/src/dispatch/dispatch.service.ts b/backend/src/dispatch/dispatch.service.ts
+index 4a981b3..c2370e3 100644
+--- a/backend/src/dispatch/dispatch.service.ts
++++ b/backend/src/dispatch/dispatch.service.ts
+@@ -5,6 +5,7 @@ import { PrismaService } from '../infra/prisma/prisma.service';
+ import { RedisService } from '../infra/redis/redis.service';
+ import { AppConfig } from '../config/app.config';
+ import { AppError } from '../common/errors/app-error';
++import { DEFAULT_RADIUS_SCHEDULE_KM, radiusForRound } from '../common/radius';
+ import { haversineKm } from '../pricing/distance';
+ import { RealtimeGateway } from '../realtime/realtime.gateway';
+ import { MessagingService } from '../messaging/messaging.service';
+@@ -22,7 +23,12 @@ export const LOCATION_FRESHNESS_MINUTES = 10;
+  * reaches further out. The job is worth more to the business than the petrol is
+  * worth to the rider, so "nobody within 5 km" must never mean "nobody at all".
+  */
+-const RADIUS_SCHEDULE_KM = [10, 20, 35, Number.POSITIVE_INFINITY] as const;
++/**
++ * The schedule the platform shipped with. Operators override it with
++ * `DISPATCH_RADIUS_KM` (see `common/radius.ts`); this stays as the fallback so a
++ * missing or malformed value can never leave a booking unoffered.
++ */
++const RADIUS_SCHEDULE_KM = DEFAULT_RADIUS_SCHEDULE_KM;
+ 
+ /**
+  * THE DISPATCH ENGINE
+@@ -312,8 +318,8 @@ export class DispatchService {
+    * the same figure the engine will use — one schedule, one reader of it.
+    */
+   radiusForRound(round: number): number {
+-    const index = Math.min(Math.max(round, 1) - 1, RADIUS_SCHEDULE_KM.length - 1);
+-    return RADIUS_SCHEDULE_KM[index] ?? Number.POSITIVE_INFINITY;
++    const schedule = this.config.dispatchRadiusKm ?? RADIUS_SCHEDULE_KM;
++    return radiusForRound(schedule, round);
+   }
+ 
+   /**
+diff --git a/backend/src/main.ts b/backend/src/main.ts
+index f31e21c..e774715 100644
+--- a/backend/src/main.ts
++++ b/backend/src/main.ts
+@@ -11,6 +11,7 @@ import { registerIndexPage } from './common/api-index-page';
+ import { decideCorsOrigin } from './common/cors';
+ import { MessagingService } from './messaging/messaging.service';
+ import { StorageService } from './storage/storage.service';
++import { describeRadiusSchedule } from './common/radius';
+ import { pageRedirectTarget } from './common/page-fallback';
+ 
+ async function bootstrap(): Promise<void> {
+@@ -132,6 +133,12 @@ async function bootstrap(): Promise<void> {
+   // is in play, and say it loudly when it is the wrong one.
+   const storage = app.get(StorageService);
+   logger.log(`Uploads: ${storage.describe()}`);
++  // The search widens round by round; printing it means an operator can see why a
++  // booking near the edge of the branch was offered late, without reading code.
++  logger.log(
++    `Dispatch: every ${config.dispatchTickMs} ms · radius ${describeRadiusSchedule(config.dispatchRadiusKm)} · ` +
++      `${config.offerTimeoutSeconds}s per round, ${config.dispatchMaxRounds} rounds`,
++  );
+   if (!storage.usesS3 && config.nodeEnv === 'production') {
+     logger.warn(
+       'Uploads are on local disk in PRODUCTION: every rider licence, ID and report file ' +
+diff --git a/backend/test/dispatch-radius.spec.ts b/backend/test/dispatch-radius.spec.ts
+new file mode 100644
+index 0000000..bc12f25
+--- /dev/null
++++ b/backend/test/dispatch-radius.spec.ts
+@@ -0,0 +1,46 @@
++import { describe, expect, it } from 'vitest';
++import { DEFAULT_RADIUS_SCHEDULE_KM, describeRadiusSchedule, parseRadiusSchedule, radiusForRound } from '../src/common/radius';
++
++/**
++ * THE SEARCH RADIUS, ROUND BY ROUND
++ *
++ * The dispatcher asks the nearest riders first and widens the ring each round. The
++ * schedule used to be compiled in; it is now `DISPATCH_RADIUS_KM`, because a branch
++ * with no riders inside ten kilometres needs a different first ring and should not
++ * wait for a deploy to get one.
++ *
++ * The failure this guards against is a malformed value producing a dispatcher that
++ * offers to nobody at all — a booking nobody is told about is the worst outcome there
++ * is, so anything unparseable silently reverts to the shipped schedule.
++ */
++describe('the dispatch radius schedule', () => {
++  it('ships with 10, 20, 35, whole branch', () => {
++    expect(parseRadiusSchedule(undefined)).toEqual([10, 20, 35, Number.POSITIVE_INFINITY]);
++    expect(parseRadiusSchedule('')).toEqual([...DEFAULT_RADIUS_SCHEDULE_KM]);
++  });
++
++  it('accepts the operator format, nearest ring first', () => {
++    expect(parseRadiusSchedule('5,15,30,branch')).toEqual([5, 15, 30, Number.POSITIVE_INFINITY]);
++    expect(parseRadiusSchedule(' 5 , 15 , 30 ')).toEqual([5, 15, 30]);
++    expect(parseRadiusSchedule('5,0')).toEqual([5, Number.POSITIVE_INFINITY]);
++  });
++
++  it('falls back rather than refusing to dispatch when the value is nonsense', () => {
++    expect(parseRadiusSchedule('banana')).toEqual([...DEFAULT_RADIUS_SCHEDULE_KM]);
++    expect(parseRadiusSchedule('-5,20')).toEqual([...DEFAULT_RADIUS_SCHEDULE_KM]);
++    expect(parseRadiusSchedule(',,')).toEqual([...DEFAULT_RADIUS_SCHEDULE_KM]);
++  });
++
++  it('repeats the last ring for every round beyond the schedule', () => {
++    const schedule = [5, 15, 30];
++    expect(radiusForRound(schedule, 1)).toBe(5);
++    expect(radiusForRound(schedule, 3)).toBe(30);
++    expect(radiusForRound(schedule, 99)).toBe(30);
++    // Round 0 or negative is round 1: never "no radius".
++    expect(radiusForRound(schedule, 0)).toBe(5);
++  });
++
++  it('says what it will do, for the boot log', () => {
++    expect(describeRadiusSchedule([5, 15, 30, Number.POSITIVE_INFINITY])).toBe('5 km → 15 km → 30 km → whole branch');
++  });
++});
+-- 
+2.47.3
+

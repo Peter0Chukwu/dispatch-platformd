@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { parseRadiusSchedule } from '../common/radius';
 import { emailLinkOrigin } from '../common/cors';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from './env.config';
@@ -150,6 +151,10 @@ export class AppConfig {
   get maxActivePerRider() { return this.config.get('DISPATCH_MAX_ACTIVE_PER_RIDER', { infer: true }); }
   get offerBatchSize() { return this.config.get('DISPATCH_OFFER_BATCH_SIZE', { infer: true }); }
   get dispatchTickMs() { return this.config.get('DISPATCH_TICK_MS', { infer: true }); }
+  /** Parsed once per call; cheap, and keeps one source of truth for the schedule. */
+  get dispatchRadiusKm(): number[] {
+    return parseRadiusSchedule(this.config.get('DISPATCH_RADIUS_KM', { infer: true }));
+  }
   get dispatchMaxRounds() { return this.config.get('DISPATCH_MAX_ROUNDS', { infer: true }); }
   /** How often the rider app should report its position (Phase 8). Advisory: the API serves it. */
   get trackingPingIntervalSeconds() { return this.config.get('TRACKING_PING_INTERVAL_SECONDS', { infer: true }); }

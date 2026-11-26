@@ -5,6 +5,7 @@ import { PrismaService } from '../infra/prisma/prisma.service';
 import { RedisService } from '../infra/redis/redis.service';
 import { AppConfig } from '../config/app.config';
 import { AppError } from '../common/errors/app-error';
+import { DEFAULT_RADIUS_SCHEDULE_KM, radiusForRound } from '../common/radius';
 import { haversineKm } from '../pricing/distance';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { MessagingService } from '../messaging/messaging.service';
@@ -22,7 +23,12 @@ export const LOCATION_FRESHNESS_MINUTES = 10;
  * reaches further out. The job is worth more to the business than the petrol is
  * worth to the rider, so "nobody within 5 km" must never mean "nobody at all".
  */
-const RADIUS_SCHEDULE_KM = [10, 20, 35, Number.POSITIVE_INFINITY] as const;
+/**
+ * The schedule the platform shipped with. Operators override it with
+ * `DISPATCH_RADIUS_KM` (see `common/radius.ts`); this stays as the fallback so a
+ * missing or malformed value can never leave a booking unoffered.
+ */
+const RADIUS_SCHEDULE_KM = DEFAULT_RADIUS_SCHEDULE_KM;
 
 /**
  * THE DISPATCH ENGINE
@@ -312,8 +318,8 @@ export class DispatchService {
    * the same figure the engine will use — one schedule, one reader of it.
    */
   radiusForRound(round: number): number {
-    const index = Math.min(Math.max(round, 1) - 1, RADIUS_SCHEDULE_KM.length - 1);
-    return RADIUS_SCHEDULE_KM[index] ?? Number.POSITIVE_INFINITY;
+    const schedule = this.config.dispatchRadiusKm ?? RADIUS_SCHEDULE_KM;
+    return radiusForRound(schedule, round);
   }
 
   /**

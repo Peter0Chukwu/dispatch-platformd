@@ -145,7 +145,14 @@ export class VerificationService {
     return {
       ...(this.exposeCodes ? { devToken: token } : {}),
       delivered: delivery.delivered,
-      deliveryReason: delivery.delivered ? undefined : delivery.reason,
+      /**
+       * The provider's own sentence when there is one.
+       *
+       * "Termii rejected the message" tells nobody anything; "Sender Id not found"
+       * tells the operator exactly which value to change. This reaches the browser so
+       * the person staring at a verification screen is not guessing.
+       */
+      deliveryReason: delivery.delivered ? undefined : (delivery.providerMessage ?? delivery.reason),
     };
   }
 
@@ -207,9 +214,9 @@ export class VerificationService {
       ...(this.exposeCodes ? { devCode: code } : {}),
       expiresInSeconds: TTL.PHONE_OTP / 1000,
       // The browser is told the truth: a code that never left the building must not
-      // be described as "sent".
+      // be described as "sent" — and when the provider said why, it says that too.
       delivered: delivery.delivered,
-      deliveryReason: delivery.delivered ? undefined : delivery.reason,
+      deliveryReason: delivery.delivered ? undefined : (delivery.providerMessage ?? delivery.reason),
     };
   }
 

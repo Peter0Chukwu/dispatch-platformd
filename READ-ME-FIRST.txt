@@ -1,118 +1,72 @@
-Three problems, three fixes — all done
+Phone verification error — what it is, and how to fix it tonight
 ===============================================================================
-Every gap I listed is closed in code. Two need a few values on the host before they
-do anything; one works the moment this deploys.
+A new Termii account comes with ONE sender ID: "N-Alert". Not TWL. And the DND route is
+not enabled on a trial. Between them, those two facts cause almost every "code error" on
+a fresh account.
 
-  git fetch && git checkout 59d054b        (or: git apply three-fixes.patch)
-
-  npm ci
-  npm run build --workspace @dispatch/shared
-  npx prisma migrate deploy                <-- ONE new migration (push subscriptions)
-  Then redeploy BOTH services (the web bundle changed: sw.js is new).
-
+SO, FIRST: CHECK YOUR TWO VALUES ON THE API SERVICE
 -------------------------------------------------------------------------------
-1. STORAGE — a licence now survives Monday
+  SMS_MODE=TERMII
+  TERMII_API_KEY=<your key>
+  TERMII_SENDER_ID=N-Alert      <-- exact case, the trial name
+  TERMII_CHANNEL=generic        <-- dnd is not active on a trial
+
+Restart the API. Then admin -> Settings -> Messaging -> Send test SMS to your own phone.
+If SMS arrives from "N-Alert", the pipe works and the rest is approval paperwork.
+
+If you had TERMII_SENDER_ID=TWL, the send failed with:
+
+  {"code":"400","message":"Sender Id not found"}
+
+Termii answers 200 with that inside the body, which is why nothing on screen explained
+itself. That is fixed in this release — see below.
+
+WHEN THAT DOES NOT FIX IT
 -------------------------------------------------------------------------------
-There was never an S3 driver; the setting was decorative. There is one now, and it
-speaks Supabase Storage.
+The API log now holds the exact sentence for every refused send:
 
-  Storage -> New bucket -> "documents", private
-  Project Settings -> Storage -> S3 access keys -> create
-  endpoint = https://<project-ref>.supabase.co/storage/v1/s3
+  ERROR [Messaging] Termii returned an error for an SMS: {"code":"400","message":"..."}
 
-On the API service:
+and the table in documentation/SMS-SETUP.md maps each message to the fix:
 
-  STORAGE_DRIVER=S3
-  S3_ENDPOINT=https://<project-ref>.supabase.co/storage/v1/s3
-  S3_REGION=auto
-  S3_BUCKET=documents
-  S3_ACCESS_KEY_ID=...
-  S3_SECRET_ACCESS_KEY=...
+  Sender Id not found            -> TERMII_SENDER_ID=N-Alert until yours is approved
+  Invalid API key/Unauthorized   -> re-copy the key (a trailing space is the usual cause)
+  Insufficient balance           -> top up; free credit is small
+  invalid channel / not allowed  -> TERMII_CHANNEL=generic on a trial
+  nothing at all arrives         -> generic route to a DND number; test to a non-DND phone
 
-Restart. The boot log says "Uploads: S3 bucket documents". If it says "LOCAL DISK ...
-files are lost on redeploy", it also names the exact value that is missing — no more
-silent downgrade. /api/v1/health now reports storage: S3 | LOCAL.
-
-Proof, and it has to be this: upload a rider document, restart the API, open it again.
-Before this change, step two was a 404 nobody could explain.
-
-Full steps: documentation/STORAGE-SUPABASE.md
-
-Files uploaded before today are gone — they were on a container that has already been
-replaced. Those riders upload again; the old keys error honestly instead of showing a
-blank image.
-
+WHAT THIS RELEASE CHANGES
 -------------------------------------------------------------------------------
-2. PUSH — an offer now reaches a phone in a pocket
+The verification page used to say "We could not send the code just now. Check the number
+and try again in a minute." Useless if the number was fine and the sender ID was not.
+
+Now it shows the provider's own words, under the apology:
+
+  Server said: Sender Id not found
+
+and the "Resend code" button does the same instead of a generic line. The provider's
+message was always being captured on the server; it just never reached the browser.
+
+While writing this I patched the email path by mistake — the two blocks look identical —
+and the test caught it. That is the reason the phone path now has its own assertion.
+
+HOW TO APPLY
 -------------------------------------------------------------------------------
-No Firebase account, no OneSignal, no per-message cost. The browser's own push service,
-keys you generate once:
+  git fetch && git checkout 13b97a1        (or: git apply sms-reason.patch)
+  Redeploy BOTH services (the web bundle changed).
 
-  npx web-push generate-vapid-keys
-
-  VAPID_PUBLIC_KEY=...
-  VAPID_PRIVATE_KEY=...
-  VAPID_SUBJECT=mailto:support@traderswelfarelogistics.online
-
-Then a rider goes to Settings -> Job alerts -> Turn on job alerts, and the phone rings
-when a job is offered — with the app closed. The card says which of the three blocks is
-in the way when it cannot work (browser, permission, server), because "enable
-notifications" is useless advice on an iPhone in a Safari tab.
-
-What gets pushed: the offer, alongside the socket event and the optional SMS.
-"TWL-2401-0007 (2.4 km to pickup) · ₦1,500 to you · 45s to accept" — tapping it opens
-the offers screen.
-
-Housekeeping is built in: a phone that uninstalls the app answers 410 and is deleted
-first time; ten consecutive failures and it goes too; a shared phone reassigns to the
-newest rider instead of double-firing.
-
-One warning: do not rotate those VAPID keys later. Every existing subscription dies
-silently and each rider has to switch alerts on again.
-
-Full steps: documentation/PUSH-NOTIFICATIONS.md
-
+AGAIN, IN THE RIGHT ORDER
 -------------------------------------------------------------------------------
-3. CASH AND BANK TRANSFERS — no gateway needed
--------------------------------------------------------------------------------
-Admin -> Deliveries -> open one -> "Record a payment". Choose Cash or Bank transfer,
-add the reference for a transfer, and the delivery is PAID.
+  1. set TERMII_SENDER_ID=N-Alert and TERMII_CHANNEL=generic, restart
+  2. admin -> Settings -> Messaging -> send a test SMS to your phone
+  3. if it arrives: apply for your own sender ID (days) and email support for the
+     DND/transactional route in the same week (weeks — the networks approve it, not
+     Termii). You do not want to be waiting on that at launch.
+  4. when both are approved: TERMII_SENDER_ID=TWL, TERMII_CHANNEL=dnd, and re-test —
+     including to a phone you know is on DND
 
-It is not a shortcut, it is the same road a card payment takes: a real payments row with
-provider CASH or BANK_TRANSFER, the same double-entry ledger, the same revenue split and
-commission, the same realtime update on the dashboard. Your staff id is on the journal
-entry — that is the control, because the money is in a named person's hands.
+Until step 4 the codes go out on the generic route. They reach most numbers, and phone
+confirmation is optional, so nothing is blocked while you wait.
 
-Two refusals, both deliberate: the amount must equal the charge (part payments are not
-modelled, and a record that does not match the charge makes the ledger lie), and a
-transfer must carry a reference (a transfer with no reference is a claim, not a record).
-
-This also fixed an accounting bug I found on the way: a bank transfer was posting to
-Paystack's clearing account, so the bank balance and Paystack's balance both lied by the
-same amount. Cash goes to cash, transfers to the bank, and an unknown provider is
-refused rather than guessed.
-
-You can start taking money this week, before Paystack's review finishes.
-
--------------------------------------------------------------------------------
-CHECKED HERE, NOT ASSUMED
-  backend typecheck clean · frontend typecheck clean · production build completed
-  (sw.js present in the bundle) · 17 test files, 140 tests passing, 15 of them new:
-   · storage: writes to the bucket with the right key and content type, refuses a
-     half-configured bucket instead of silently writing to disk, round-trips a local
-     file, reports a refused upload instead of pretending
-   · push: one encrypted send per device, 410 prunes, ten failures prune, no keys
-     means no work at all
-   · money: cash needs nothing, a transfer needs a reference, and the ledger routes
-     each to the right account
-
-WHAT TO DO AFTER DEPLOYING, IN ORDER
-  1. migrate deploy, then curl /api/v1/health and read storage and push
-  2. set the storage values, redeploy, upload + restart + open a document
-  3. set the VAPID keys, redeploy, switch job alerts on from a rider's phone
-  4. open a delivery as admin and record one cash payment — then look at
-     admin -> Finance and confirm the ledger still balances
-
-Still on your desk, unchanged by this: Paystack paperwork, Supabase Free having no
-backups (the workflow I added needs SUPABASE_DATABASE_URL), the demo logins that are
-still live, and a Terms page.
+CHECKED HERE
+  typecheck clean · 19 test files, 151 tests passing (1 new) · production build completed
