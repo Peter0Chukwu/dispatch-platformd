@@ -241,13 +241,30 @@ describe('Phase 3 — pricing engine and delivery booking', () => {
       expect(BigInt(created.body.chargeKobo)).toBeGreaterThan(1000n * 100n);
     });
 
-    it('rejects a package description that is too short', async () => {
-      const res = await request(app.getHttpServer())
+    /**
+     * The description became optional when the request-a-rider flow was rebuilt: the
+     * form asks where it is going and how big it is, and a description is "a courtesy
+     * to the rider, not a requirement to book" (`schemas/delivery.ts`).
+     *
+     * This test used to demand a 422 for the word "box" — a rule the API no longer has,
+     * so it failed on every push for weeks while the product was correct. A test that
+     * disagrees with the contract is a bug in the test. The limit that does exist (500
+     * characters) is the one asserted now, because that is the one that can bite.
+     */
+    it('accepts a short description and refuses one over the column limit', async () => {
+      const short = await request(app.getHttpServer())
         .post('/api/v1/deliveries')
         .set(auth())
         .send(booking({ packageDescription: 'box' }))
+        .expect(201);
+      expect(short.body.reference).toBeTruthy();
+
+      const long = await request(app.getHttpServer())
+        .post('/api/v1/deliveries')
+        .set(auth())
+        .send(booking({ packageDescription: 'x'.repeat(501) }))
         .expect(422);
-      expect(res.body.error.details[0].field).toBe('packageDescription');
+      expect(long.body.error.details[0].field).toBe('packageDescription');
     });
 
     it('rejects a booking without accepting the terms', async () => {

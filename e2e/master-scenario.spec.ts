@@ -130,7 +130,10 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
   const customerContext = await browser.newContext();
   const riderContext = await browser.newContext({
     viewport: { width: 430, height: 932 },
-    geolocation: { latitude: 6.4301, longitude: 3.4197 },
+    // Ring Road, Benin City — where the pickup in this journey is. The rider's own
+    // position is reported by the page from this, so it has to be a real place the
+    // service zone covers, not a leftover Lagos coordinate.
+    geolocation: { latitude: 6.3351, longitude: 5.6256 },
     permissions: ['geolocation'],
   });
   const adminContext = await browser.newContext();
@@ -146,6 +149,14 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
     ['admin', adminPage],
   ] as Array<[string, Page]>) {
     page.on('pageerror', (error) => problems.push(`${name} pageerror: ${error}`));
+    // The console only says "Failed to load resource"; the response listener says
+    // *which* resource, which is the difference between a five-minute fix and a hunt.
+    page.on('response', (response) => {
+      if (response.status() < 400) return;
+      const url = response.url();
+      if (response.status() === 401 && /\/auth\/refresh$/.test(url)) return;
+      problems.push(`${name} ${response.status()} ${url}`);
+    });
     page.on('console', (message) => {
       if (message.type() !== 'error') return;
       // Before anyone signs in, the app probes `/auth/refresh` and is correctly told
@@ -234,9 +245,12 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
 
   /* ── 5 ───────────────────────────────────────────────────────────────────── */
   await test.step('5. step 1 — pickup from a real saved location', async () => {
-    await customerPage.getByLabel('Search saved locations').fill('Lekki');
+    // The saved-location catalogue is Benin City's (the app moved from the Lagos pilot
+    // and the fixtures went with it). Naming a Lagos street here is what broke the
+    // browser job: it waited twenty seconds for a button that no longer exists.
+    await customerPage.getByLabel('Search saved locations').fill('Ring Road');
     await customerPage.waitForTimeout(400);
-    await customerPage.getByRole('button', { name: /Lekki — Phase 1/ }).click();
+    await customerPage.getByRole('button', { name: /Ring Road — Oba Ovonramwen Square/ }).click();
     await customerPage.getByLabel('Contact name').fill('Ada Okafor');
     await customerPage.getByLabel('Contact phone').fill(CUSTOMER.phone);
     await customerPage.getByRole('button', { name: 'Continue' }).click();
@@ -244,9 +258,9 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
 
   /* ── 6 ───────────────────────────────────────────────────────────────────── */
   await test.step('6. step 2 — drop-off, and the server prices the trip', async () => {
-    await customerPage.getByLabel('Search saved locations').fill('Yaba');
+    await customerPage.getByLabel('Search saved locations').fill('Ugbowo');
     await customerPage.waitForTimeout(400);
-    await customerPage.getByRole('button', { name: /Yaba — Commercial Avenue/ }).click();
+    await customerPage.getByRole('button', { name: /Ugbowo — Shopping Complex/ }).click();
     await customerPage.getByLabel('Contact name').fill('Chinedu Eze');
     await customerPage.getByLabel('Contact phone').fill('08069876543');
     await customerPage.waitForTimeout(1500);
@@ -255,8 +269,10 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
 
   /* ── 7 ───────────────────────────────────────────────────────────────────── */
   await test.step('7. step 3 — the package', async () => {
+    // The package step stopped asking for a weight when the request form was rebuilt:
+    // the size of the parcel is a category now, and that is what prices the trip.
+    await customerPage.getByLabel('Size of the parcel').selectOption('DOCUMENTS');
     await customerPage.getByLabel('What is inside?').fill('One sealed A4 envelope with signed contracts');
-    await customerPage.getByLabel('Weight (kg)').fill('0.5');
     await customerPage.getByRole('button', { name: /Express/ }).click();
     await customerPage.waitForTimeout(1200);
     await shot(customerPage, 'e2e-02-booking-package-step.png');
@@ -274,8 +290,10 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
 
   /* ── 9 ───────────────────────────────────────────────────────────────────── */
   const booking = await test.step('9. the booking is created with that charge', async () => {
+    // The bill step now asks the customer to choose: accept the price, or name one.
+    await customerPage.getByRole('button', { name: /Accept the bill/ }).click();
     await customerPage.getByRole('checkbox').first().check();
-    await customerPage.getByRole('button', { name: /Confirm booking/ }).click();
+    await customerPage.getByRole('button', { name: /Accept and alert riders/ }).click();
     await customerPage.waitForURL(/\/app\/deliveries\/[0-9a-f-]{36}/, { timeout: 30_000 });
     const row = await api<{ items: Array<{ id: string; reference: string; status: string; chargeKobo: string }> }>(
       '/deliveries?perPage=1',
@@ -325,7 +343,8 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
       await riderPage.getByRole('link', { name: 'Offers' }).first().click();
       await riderPage.waitForURL('**/rider/offers');
     }
-    const accepts = riderPage.getByRole('button', { name: 'Accept job' });
+    // The button names the money now: "Accept ₦2,500".
+    const accepts = riderPage.getByRole('button', { name: /^Accept / });
     await accepts.first().waitFor({ timeout: 30_000 });
 
     // Several jobs can be offered at once, so the button is picked by the card that
@@ -384,8 +403,8 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
       if (!position) await riderPage.waitForTimeout(1500);
     }
     expect(position, 'no position was ever reported by the rider device').not.toBeNull();
-    expect(Math.abs(position!.lat - 6.4301)).toBeLessThan(0.05);
-    expect(Math.abs(position!.lng - 3.4197)).toBeLessThan(0.05);
+    expect(Math.abs(position!.lat - 6.3351)).toBeLessThan(0.05);
+    expect(Math.abs(position!.lng - 5.6256)).toBeLessThan(0.05);
   });
 
   /* ── 14 ──────────────────────────────────────────────────────────────────── */

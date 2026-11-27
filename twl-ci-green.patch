@@ -1,0 +1,319 @@
+diff --git a/backend/src/deliveries/deliveries.service.ts b/backend/src/deliveries/deliveries.service.ts
+index deea6bd..e4b9633 100644
+--- a/backend/src/deliveries/deliveries.service.ts
++++ b/backend/src/deliveries/deliveries.service.ts
+@@ -79,6 +79,7 @@ function toDeliveryDto(delivery: {
+   packageWeightKg: number | null;
+   isFragile: boolean;
+   specialInstructions: string | null;
++  packagePhotoKey?: string | null;
+   scheduledFor: Date | null;
+   quotedKobo?: bigint | null;
+   askKobo?: bigint | null;
+@@ -124,6 +125,7 @@ function toDeliveryDto(delivery: {
+       isFragile: delivery.isFragile,
+       specialInstructions: delivery.specialInstructions,
+     },
++    hasPackagePhoto: Boolean(delivery.packagePhotoKey),
+     scheduledFor: delivery.scheduledFor,
+     chargeKobo: delivery.chargeKobo.toString(),
+     /**
+diff --git a/backend/src/rider-jobs/rider-jobs.service.ts b/backend/src/rider-jobs/rider-jobs.service.ts
+index 1f347d3..df038d5 100644
+--- a/backend/src/rider-jobs/rider-jobs.service.ts
++++ b/backend/src/rider-jobs/rider-jobs.service.ts
+@@ -498,6 +498,8 @@ export class RiderJobsService {
+     packageWeightKg: number | null;
+     isFragile: boolean;
+     specialInstructions: string | null;
++    /** Only the fact that a photo exists — the key is server-side bookkeeping. */
++    packagePhotoKey: string | null;
+     chargeKobo: bigint;
+     commissionSnapshot: unknown;
+     createdAt: Date;
+@@ -526,6 +528,12 @@ export class RiderJobsService {
+       distanceKm: delivery.distanceKm,
+       durationMinutes: delivery.durationMinutes,
+       recipientName: delivery.recipientName,
++      /**
++       * Without this the rider screen fetched the photo unconditionally, and every
++       * delivery without one answered 404 — a red line in the console on a phone,
++       * and noise that hid real errors.
++       */
++      hasPackagePhoto: Boolean(delivery.packagePhotoKey),
+       package: {
+         category: delivery.packageCategory,
+         description: delivery.packageDescription,
+diff --git a/backend/test/deliveries.e2e.spec.ts b/backend/test/deliveries.e2e.spec.ts
+index 001e877..ce1fce5 100644
+--- a/backend/test/deliveries.e2e.spec.ts
++++ b/backend/test/deliveries.e2e.spec.ts
+@@ -241,13 +241,30 @@ describe('Phase 3 — pricing engine and delivery booking', () => {
+       expect(BigInt(created.body.chargeKobo)).toBeGreaterThan(1000n * 100n);
+     });
+ 
+-    it('rejects a package description that is too short', async () => {
+-      const res = await request(app.getHttpServer())
++    /**
++     * The description became optional when the request-a-rider flow was rebuilt: the
++     * form asks where it is going and how big it is, and a description is "a courtesy
++     * to the rider, not a requirement to book" (`schemas/delivery.ts`).
++     *
++     * This test used to demand a 422 for the word "box" — a rule the API no longer has,
++     * so it failed on every push for weeks while the product was correct. A test that
++     * disagrees with the contract is a bug in the test. The limit that does exist (500
++     * characters) is the one asserted now, because that is the one that can bite.
++     */
++    it('accepts a short description and refuses one over the column limit', async () => {
++      const short = await request(app.getHttpServer())
+         .post('/api/v1/deliveries')
+         .set(auth())
+         .send(booking({ packageDescription: 'box' }))
++        .expect(201);
++      expect(short.body.reference).toBeTruthy();
++
++      const long = await request(app.getHttpServer())
++        .post('/api/v1/deliveries')
++        .set(auth())
++        .send(booking({ packageDescription: 'x'.repeat(501) }))
+         .expect(422);
+-      expect(res.body.error.details[0].field).toBe('packageDescription');
++      expect(long.body.error.details[0].field).toBe('packageDescription');
+     });
+ 
+     it('rejects a booking without accepting the terms', async () => {
+diff --git a/e2e/master-scenario.spec.ts b/e2e/master-scenario.spec.ts
+index 026426b..7af6ae6 100644
+--- a/e2e/master-scenario.spec.ts
++++ b/e2e/master-scenario.spec.ts
+@@ -130,7 +130,10 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+   const customerContext = await browser.newContext();
+   const riderContext = await browser.newContext({
+     viewport: { width: 430, height: 932 },
+-    geolocation: { latitude: 6.4301, longitude: 3.4197 },
++    // Ring Road, Benin City — where the pickup in this journey is. The rider's own
++    // position is reported by the page from this, so it has to be a real place the
++    // service zone covers, not a leftover Lagos coordinate.
++    geolocation: { latitude: 6.3351, longitude: 5.6256 },
+     permissions: ['geolocation'],
+   });
+   const adminContext = await browser.newContext();
+@@ -146,6 +149,14 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+     ['admin', adminPage],
+   ] as Array<[string, Page]>) {
+     page.on('pageerror', (error) => problems.push(`${name} pageerror: ${error}`));
++    // The console only says "Failed to load resource"; the response listener says
++    // *which* resource, which is the difference between a five-minute fix and a hunt.
++    page.on('response', (response) => {
++      if (response.status() < 400) return;
++      const url = response.url();
++      if (response.status() === 401 && /\/auth\/refresh$/.test(url)) return;
++      problems.push(`${name} ${response.status()} ${url}`);
++    });
+     page.on('console', (message) => {
+       if (message.type() !== 'error') return;
+       // Before anyone signs in, the app probes `/auth/refresh` and is correctly told
+@@ -234,9 +245,12 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+ 
+   /* ── 5 ───────────────────────────────────────────────────────────────────── */
+   await test.step('5. step 1 — pickup from a real saved location', async () => {
+-    await customerPage.getByLabel('Search saved locations').fill('Lekki');
++    // The saved-location catalogue is Benin City's (the app moved from the Lagos pilot
++    // and the fixtures went with it). Naming a Lagos street here is what broke the
++    // browser job: it waited twenty seconds for a button that no longer exists.
++    await customerPage.getByLabel('Search saved locations').fill('Ring Road');
+     await customerPage.waitForTimeout(400);
+-    await customerPage.getByRole('button', { name: /Lekki — Phase 1/ }).click();
++    await customerPage.getByRole('button', { name: /Ring Road — Oba Ovonramwen Square/ }).click();
+     await customerPage.getByLabel('Contact name').fill('Ada Okafor');
+     await customerPage.getByLabel('Contact phone').fill(CUSTOMER.phone);
+     await customerPage.getByRole('button', { name: 'Continue' }).click();
+@@ -244,9 +258,9 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+ 
+   /* ── 6 ───────────────────────────────────────────────────────────────────── */
+   await test.step('6. step 2 — drop-off, and the server prices the trip', async () => {
+-    await customerPage.getByLabel('Search saved locations').fill('Yaba');
++    await customerPage.getByLabel('Search saved locations').fill('Ugbowo');
+     await customerPage.waitForTimeout(400);
+-    await customerPage.getByRole('button', { name: /Yaba — Commercial Avenue/ }).click();
++    await customerPage.getByRole('button', { name: /Ugbowo — Shopping Complex/ }).click();
+     await customerPage.getByLabel('Contact name').fill('Chinedu Eze');
+     await customerPage.getByLabel('Contact phone').fill('08069876543');
+     await customerPage.waitForTimeout(1500);
+@@ -255,8 +269,10 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+ 
+   /* ── 7 ───────────────────────────────────────────────────────────────────── */
+   await test.step('7. step 3 — the package', async () => {
++    // The package step stopped asking for a weight when the request form was rebuilt:
++    // the size of the parcel is a category now, and that is what prices the trip.
++    await customerPage.getByLabel('Size of the parcel').selectOption('DOCUMENTS');
+     await customerPage.getByLabel('What is inside?').fill('One sealed A4 envelope with signed contracts');
+-    await customerPage.getByLabel('Weight (kg)').fill('0.5');
+     await customerPage.getByRole('button', { name: /Express/ }).click();
+     await customerPage.waitForTimeout(1200);
+     await shot(customerPage, 'e2e-02-booking-package-step.png');
+@@ -274,8 +290,10 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+ 
+   /* ── 9 ───────────────────────────────────────────────────────────────────── */
+   const booking = await test.step('9. the booking is created with that charge', async () => {
++    // The bill step now asks the customer to choose: accept the price, or name one.
++    await customerPage.getByRole('button', { name: /Accept the bill/ }).click();
+     await customerPage.getByRole('checkbox').first().check();
+-    await customerPage.getByRole('button', { name: /Confirm booking/ }).click();
++    await customerPage.getByRole('button', { name: /Accept and alert riders/ }).click();
+     await customerPage.waitForURL(/\/app\/deliveries\/[0-9a-f-]{36}/, { timeout: 30_000 });
+     const row = await api<{ items: Array<{ id: string; reference: string; status: string; chargeKobo: string }> }>(
+       '/deliveries?perPage=1',
+@@ -325,7 +343,8 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+       await riderPage.getByRole('link', { name: 'Offers' }).first().click();
+       await riderPage.waitForURL('**/rider/offers');
+     }
+-    const accepts = riderPage.getByRole('button', { name: 'Accept job' });
++    // The button names the money now: "Accept ₦2,500".
++    const accepts = riderPage.getByRole('button', { name: /^Accept / });
+     await accepts.first().waitFor({ timeout: 30_000 });
+ 
+     // Several jobs can be offered at once, so the button is picked by the card that
+@@ -384,8 +403,8 @@ test('the master scenario: a new customer books, a rider delivers, the numbers a
+       if (!position) await riderPage.waitForTimeout(1500);
+     }
+     expect(position, 'no position was ever reported by the rider device').not.toBeNull();
+-    expect(Math.abs(position!.lat - 6.4301)).toBeLessThan(0.05);
+-    expect(Math.abs(position!.lng - 3.4197)).toBeLessThan(0.05);
++    expect(Math.abs(position!.lat - 6.3351)).toBeLessThan(0.05);
++    expect(Math.abs(position!.lng - 5.6256)).toBeLessThan(0.05);
+   });
+ 
+   /* ── 14 ──────────────────────────────────────────────────────────────────── */
+diff --git a/frontend/src/hooks/useRider.ts b/frontend/src/hooks/useRider.ts
+index 209dade..e3a402c 100644
+--- a/frontend/src/hooks/useRider.ts
++++ b/frontend/src/hooks/useRider.ts
+@@ -107,6 +107,8 @@ export interface RiderJob {
+   distanceKm: number | null;
+   durationMinutes: number | null;
+   recipientName: string;
++  /** Absent on older payloads; treated as "no photo" rather than "ask anyway". */
++  hasPackagePhoto?: boolean;
+   package: {
+     category: string;
+     description: string;
+diff --git a/frontend/src/pages/rider/ActiveJobPage.tsx b/frontend/src/pages/rider/ActiveJobPage.tsx
+index 19f6e53..7ecc9ac 100644
+--- a/frontend/src/pages/rider/ActiveJobPage.tsx
++++ b/frontend/src/pages/rider/ActiveJobPage.tsx
+@@ -278,7 +278,9 @@ export default function ActiveJobPage() {
+               <Badge tone="neutral">{data.package.weightKg ? `${data.package.weightKg} kg` : 'weight not stated'}</Badge>
+               {data.package.isFragile && <Badge tone="warning">fragile — handle with care</Badge>}
+             </div>
+-            <DeliveryPhoto deliveryId={data.id} className="h-44 w-full rounded-xl object-cover" />
++            {data.hasPackagePhoto && (
++              <DeliveryPhoto deliveryId={data.id} className="h-44 w-full rounded-xl object-cover" />
++            )}
+           </CardBody>
+         </Card>
+ 
+diff --git a/scripts/audit-runtime.mjs b/scripts/audit-runtime.mjs
+index 3509184..03c8409 100644
+--- a/scripts/audit-runtime.mjs
++++ b/scripts/audit-runtime.mjs
+@@ -32,6 +32,14 @@ const BUILD_ONLY = new Map([
+   ['prisma', 'the migration CLI — runs once as a compose job, never serves a request'],
+   ['@prisma/config', "prisma CLI's config loader, pulled in only by the CLI"],
+   ['deepmerge-ts', "a dependency of @prisma/config; reachable only inside the CLI"],
++  // `effect` is pinned exactly by @prisma/config (3.21.0, no patched 3.x exists, and
++  // 4.x would break the CLI's API). Reachability, verified 2026-11-26:
++  //   prisma → @prisma/config → effect     the migration CLI, which runs as a job and exits
++  //   @prisma/client → (no dependencies)   the runtime never loads either of them
++  // and nothing in backend/src or prisma/ imports it. The advisory is a ReDoS in the
++  // schema template-literal compiler, which parses OUR schema file, not user input.
++  // Re-check this the moment Prisma is upgraded — that is the whole condition on it.
++  ['effect', "required by @prisma/config, which only the Prisma CLI loads"],
+   ['@nestjs/cli', 'the Nest build tool'],
+   ['fork-ts-checker-webpack-plugin', 'dev-server type checking'],
+   ['glob', 'a transitive dependency of build tooling'],
+diff --git a/scripts/capture-phase7.mjs b/scripts/capture-phase7.mjs
+index 41d9651..b586016 100644
+--- a/scripts/capture-phase7.mjs
++++ b/scripts/capture-phase7.mjs
+@@ -52,9 +52,9 @@ const unPaid = await fetch(`${API}/deliveries`, {
+     deliveryType: 'STANDARD',
+     pickup: {
+       address: 'Ring Road, Oba Ovonramwen Square, Benin City',
+-      landmark: 'By the Oba’s palace roundabout roundabout',
+-      lat: 6.4281,
+-      lng: 3.4219,
++      landmark: 'By the Oba’s palace roundabout',
++      lat: 6.3350,
++      lng: 5.6257,
+       contactName: 'Ada Okafor',
+       contactPhone: '+2348039876543',
+     },
+diff --git a/scripts/seed-demo-phase4.mjs b/scripts/seed-demo-phase4.mjs
+index 0bcf65c..6306658 100644
+--- a/scripts/seed-demo-phase4.mjs
++++ b/scripts/seed-demo-phase4.mjs
+@@ -196,9 +196,9 @@ async function main() {
+       deliveryType: 'STANDARD',
+       pickup: {
+         address: 'Ring Road, Oba Ovonramwen Square, Benin City',
+-        landmark: 'By the Oba’s palace roundabout roundabout',
+-        lat: 6.4281,
+-        lng: 3.4219,
++        landmark: 'By the Oba’s palace roundabout',
++        lat: 6.3350,
++        lng: 5.6257,
+         contactName: 'Ada Okafor',
+         contactPhone: '+2348039876543',
+       },
+diff --git a/scripts/seed-demo-phase6.mjs b/scripts/seed-demo-phase6.mjs
+index b0a0450..11a86c0 100644
+--- a/scripts/seed-demo-phase6.mjs
++++ b/scripts/seed-demo-phase6.mjs
+@@ -32,9 +32,9 @@ const TINY_PNG =
+ 
+ const PICKUP = {
+   address: 'Ring Road, Oba Ovonramwen Square, Benin City',
+-  landmark: 'By the Oba’s palace roundabout roundabout',
+-  lat: 6.4281,
+-  lng: 3.4219,
++  landmark: 'By the Oba’s palace roundabout',
++  lat: 6.3350,
++  lng: 5.6257,
+   contactName: 'Ada Okafor',
+   contactPhone: '+2348039876543',
+ };
+diff --git a/scripts/seed-demo-phase7.mjs b/scripts/seed-demo-phase7.mjs
+index 3783d2b..a47127f 100644
+--- a/scripts/seed-demo-phase7.mjs
++++ b/scripts/seed-demo-phase7.mjs
+@@ -33,9 +33,9 @@ const ADMIN_PASSWORD = process.env.DEMO_ADMIN_PASSWORD ?? 'Admin@12345';
+ 
+ const PICKUP = {
+   address: 'Ring Road, Oba Ovonramwen Square, Benin City',
+-  landmark: 'By the Oba’s palace roundabout roundabout',
+-  lat: 6.4281,
+-  lng: 3.4219,
++  landmark: 'By the Oba’s palace roundabout',
++  lat: 6.3350,
++  lng: 5.6257,
+   contactName: 'Ada Okafor',
+   contactPhone: '+2348039876543',
+ };
+diff --git a/scripts/seed-demo-phase8.mjs b/scripts/seed-demo-phase8.mjs
+index 1979984..8c3e06f 100644
+--- a/scripts/seed-demo-phase8.mjs
++++ b/scripts/seed-demo-phase8.mjs
+@@ -25,9 +25,9 @@ const RIDER = { email: 'demo.rider@dispatch.test', password: 'Rider@12345' };
+ 
+ const PICKUP = {
+   address: 'Ring Road, Oba Ovonramwen Square, Benin City',
+-  landmark: 'By the Oba’s palace roundabout roundabout',
+-  lat: 6.4281,
+-  lng: 3.4219,
++  landmark: 'By the Oba’s palace roundabout',
++  lat: 6.3350,
++  lng: 5.6257,
+   contactName: 'Ada Okafor',
+   contactPhone: '+2348039876543',
+ };

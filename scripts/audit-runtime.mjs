@@ -32,6 +32,14 @@ const BUILD_ONLY = new Map([
   ['prisma', 'the migration CLI — runs once as a compose job, never serves a request'],
   ['@prisma/config', "prisma CLI's config loader, pulled in only by the CLI"],
   ['deepmerge-ts', "a dependency of @prisma/config; reachable only inside the CLI"],
+  // `effect` is pinned exactly by @prisma/config (3.21.0, no patched 3.x exists, and
+  // 4.x would break the CLI's API). Reachability, verified 2026-11-26:
+  //   prisma → @prisma/config → effect     the migration CLI, which runs as a job and exits
+  //   @prisma/client → (no dependencies)   the runtime never loads either of them
+  // and nothing in backend/src or prisma/ imports it. The advisory is a ReDoS in the
+  // schema template-literal compiler, which parses OUR schema file, not user input.
+  // Re-check this the moment Prisma is upgraded — that is the whole condition on it.
+  ['effect', "required by @prisma/config, which only the Prisma CLI loads"],
   ['@nestjs/cli', 'the Nest build tool'],
   ['fork-ts-checker-webpack-plugin', 'dev-server type checking'],
   ['glob', 'a transitive dependency of build tooling'],

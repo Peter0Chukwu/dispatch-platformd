@@ -79,6 +79,7 @@ function toDeliveryDto(delivery: {
   packageWeightKg: number | null;
   isFragile: boolean;
   specialInstructions: string | null;
+  packagePhotoKey?: string | null;
   scheduledFor: Date | null;
   quotedKobo?: bigint | null;
   askKobo?: bigint | null;
@@ -124,6 +125,7 @@ function toDeliveryDto(delivery: {
       isFragile: delivery.isFragile,
       specialInstructions: delivery.specialInstructions,
     },
+    hasPackagePhoto: Boolean(delivery.packagePhotoKey),
     scheduledFor: delivery.scheduledFor,
     chargeKobo: delivery.chargeKobo.toString(),
     /**

@@ -278,7 +278,9 @@ export default function ActiveJobPage() {
               <Badge tone="neutral">{data.package.weightKg ? `${data.package.weightKg} kg` : 'weight not stated'}</Badge>
               {data.package.isFragile && <Badge tone="warning">fragile — handle with care</Badge>}
             </div>
-            <DeliveryPhoto deliveryId={data.id} className="h-44 w-full rounded-xl object-cover" />
+            {data.hasPackagePhoto && (
+              <DeliveryPhoto deliveryId={data.id} className="h-44 w-full rounded-xl object-cover" />
+            )}
           </CardBody>
         </Card>
 

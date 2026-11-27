@@ -52,9 +52,9 @@ const unPaid = await fetch(`${API}/deliveries`, {
     deliveryType: 'STANDARD',
     pickup: {
       address: 'Ring Road, Oba Ovonramwen Square, Benin City',
-      landmark: 'By the Oba’s palace roundabout roundabout',
-      lat: 6.4281,
-      lng: 3.4219,
+      landmark: 'By the Oba’s palace roundabout',
+      lat: 6.3350,
+      lng: 5.6257,
       contactName: 'Ada Okafor',
       contactPhone: '+2348039876543',
     },

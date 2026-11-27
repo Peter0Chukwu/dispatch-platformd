@@ -107,6 +107,8 @@ export interface RiderJob {
   distanceKm: number | null;
   durationMinutes: number | null;
   recipientName: string;
+  /** Absent on older payloads; treated as "no photo" rather than "ask anyway". */
+  hasPackagePhoto?: boolean;
   package: {
     category: string;
     description: string;

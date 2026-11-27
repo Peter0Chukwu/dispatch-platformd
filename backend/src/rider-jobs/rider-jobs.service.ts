@@ -498,6 +498,8 @@ export class RiderJobsService {
     packageWeightKg: number | null;
     isFragile: boolean;
     specialInstructions: string | null;
+    /** Only the fact that a photo exists — the key is server-side bookkeeping. */
+    packagePhotoKey: string | null;
     chargeKobo: bigint;
     commissionSnapshot: unknown;
     createdAt: Date;
@@ -526,6 +528,12 @@ export class RiderJobsService {
       distanceKm: delivery.distanceKm,
       durationMinutes: delivery.durationMinutes,
       recipientName: delivery.recipientName,
+      /**
+       * Without this the rider screen fetched the photo unconditionally, and every
+       * delivery without one answered 404 — a red line in the console on a phone,
+       * and noise that hid real errors.
+       */
+      hasPackagePhoto: Boolean(delivery.packagePhotoKey),
       package: {
         category: delivery.packageCategory,
         description: delivery.packageDescription,
