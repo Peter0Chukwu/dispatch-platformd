@@ -1,0 +1,119 @@
+From 0cf49f168711c97ebd96f01a669bc327340562b9 Mon Sep 17 00:00:00 2001
+From: TWL Build <build@twl.local>
+Date: Mon, 30 Nov 2026 11:06:36 +0000
+Subject: [PATCH] fix(test): run one test file at a time, because Vitest 4
+ quietly stopped honouring the setting that did it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This is the whole of the red build, and it was one line.
+
+`backend/vitest.config.ts` asked for serial test files the way Vitest 3 spelled it:
+
+    poolOptions: { forks: { singleFork: true } }
+
+Vitest 4 removed `poolOptions` — and the log says so, at the top, as a DEPRECATED
+notice rather than an error. The key is now ignored. The suite therefore ran as many
+files at once as the machine has cores.
+
+Every e2e file here shares one Postgres database and empties the same tables in
+`beforeEach` (`resetUsers`). Two files running together means one file's DELETE lands
+inside the other's fixture: a user vanishes between creating it and signing in, a rider
+vanishes between approval and its documents. That is exactly the wall in the log —
+P2002 on `riderCode` and `staffCode`, P2003 and P2025 "record not found", Postgres
+deadlocks, a few 401s and 500s — 156 failures with nothing actually wrong in the
+product.
+
+It failed on GitHub and passed here for a boring reason: the runner has four cores, so
+four forks; this machine reports two. Reproduced by asking for what the runner has:
+
+    npx vitest run --maxWorkers=4   →  163 failed / 396   (before)
+    npx vitest run --maxWorkers=4   →  396 passed / 396   (after)
+
+The fix is the top-level option that replaced it, understood by both Vitest 3 and 4:
+
+    fileParallelism: false
+
+with the reasoning written beside it, so the next person who is tempted to "speed the
+suite up" reads why it cannot be.
+
+SECOND, AND UNRELATED: a test that could fail on its own
+`lets the rider call the customer back, and never exposes a phone number` proved its
+point by scanning the serialised call for ten digits in a row. A uuid eventually
+contains ten digits by chance, and in that CI run one did
+(`09d908a3-3b44-4711-bc7f-5994744844fd`). Nothing had leaked; the assertion was the
+bug. It now asserts what we mean: the payload has exactly four fields, and no field's
+value is phone-number shaped.
+
+VERIFIED
+  vitest, default cores ................ 396 passed / 34 files
+  vitest --maxWorkers=4 (the runner) .... 396 passed / 34 files
+  API typecheck ......................... clean
+---
+ backend/test/call-signaling.spec.ts | 17 +++++++++++++++--
+ backend/vitest.config.ts            | 20 +++++++++++++++++++-
+ 2 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/backend/test/call-signaling.spec.ts b/backend/test/call-signaling.spec.ts
+index 542db6f..8e05e4b 100644
+--- a/backend/test/call-signaling.spec.ts
++++ b/backend/test/call-signaling.spec.ts
+@@ -69,8 +69,21 @@ describe('phase 7 — in-app calling', () => {
+     expect(outcome.ok).toBe(true);
+     if (!outcome.ok) return;
+     expect(outcome.call.peerUserId).toBe('user-customer');
+-    // The whole object is ids and types — there is no field a number could hide in.
+-    expect(JSON.stringify(outcome.call)).not.toMatch(/\d{10,}/);
++
++    /**
++     * The rule is "no phone number anywhere in the payload", and the old assertion
++     * tried to prove it by scanning the serialised object for ten digits in a row.
++     * That is not the rule — a random uuid eventually contains ten digits by chance
++     * (`09d908a3-3b44-4711-bc7f-5994744844fd` does), so the test failed on a CI run
++     * while nothing at all had leaked. Two assertions that say what we mean:
++     */
++    // 1. the shape is exactly the four fields we intend to publish, so a new field
++    //    carrying a number would have to be added deliberately, not by accident;
++    expect(Object.keys(outcome.call).sort()).toEqual(['callId', 'deliveryId', 'peerType', 'peerUserId']);
++    // 2. no field's value is phone-number shaped (7+ digits, optionally with a +).
++    for (const value of Object.values(outcome.call)) {
++      expect(String(value)).not.toMatch(/^\+?\d{7,}$/);
++    }
+   });
+ 
+   it('refuses a stranger, without confirming the delivery exists', async () => {
+diff --git a/backend/vitest.config.ts b/backend/vitest.config.ts
+index 1ae9ad8..d84ff9b 100644
+--- a/backend/vitest.config.ts
++++ b/backend/vitest.config.ts
+@@ -28,7 +28,25 @@ export default defineConfig({
+     setupFiles: ['test/setup-env.ts'],
+     globalSetup: ['test/global-setup.ts'],
+     pool: 'forks',
+-    poolOptions: { forks: { singleFork: true } },
++    /**
++     * ONE TEST FILE AT A TIME, and this is a correctness requirement, not a
++     * preference.
++     *
++     * Every e2e file here talks to the same Postgres database and starts by
++     * emptying the shared tables (`resetUsers()`). When two files run at once, one
++     * file's DELETE lands in the middle of the other file's fixture: users vanish
++     * between a create and a login, riders disappear between an approval and a
++     * document upload. The symptoms are a wall of P2002 (duplicate riderCode),
++     * P2003/P2025 (foreign key, record not found), deadlocks, and a suite that
++     * fails 150 tests without a single one of them being wrong.
++     *
++     * This used to be expressed as `poolOptions.forks.singleFork`, which Vitest 4
++     * removed — the key is now silently ignored, which is why the CI runner (four
++     * cores, four forks) started failing while a two-core laptop still passed.
++     * `fileParallelism` is the top-level option that replaced it, and it is
++     * honoured by both Vitest 3 and 4.
++     */
++    fileParallelism: false,
+     testTimeout: 30_000,
+     hookTimeout: 30_000,
+   },
+-- 
+2.47.3
+

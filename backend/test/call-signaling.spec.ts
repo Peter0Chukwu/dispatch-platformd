@@ -69,8 +69,21 @@ describe('phase 7 — in-app calling', () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.call.peerUserId).toBe('user-customer');
-    // The whole object is ids and types — there is no field a number could hide in.
-    expect(JSON.stringify(outcome.call)).not.toMatch(/\d{10,}/);
+
+    /**
+     * The rule is "no phone number anywhere in the payload", and the old assertion
+     * tried to prove it by scanning the serialised object for ten digits in a row.
+     * That is not the rule — a random uuid eventually contains ten digits by chance
+     * (`09d908a3-3b44-4711-bc7f-5994744844fd` does), so the test failed on a CI run
+     * while nothing at all had leaked. Two assertions that say what we mean:
+     */
+    // 1. the shape is exactly the four fields we intend to publish, so a new field
+    //    carrying a number would have to be added deliberately, not by accident;
+    expect(Object.keys(outcome.call).sort()).toEqual(['callId', 'deliveryId', 'peerType', 'peerUserId']);
+    // 2. no field's value is phone-number shaped (7+ digits, optionally with a +).
+    for (const value of Object.values(outcome.call)) {
+      expect(String(value)).not.toMatch(/^\+?\d{7,}$/);
+    }
   });
 
   it('refuses a stranger, without confirming the delivery exists', async () => {
