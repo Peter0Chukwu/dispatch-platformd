@@ -1,0 +1,909 @@
+From 5b1f3cd4efb202da9458f7e275cfd4cab64be7b5 Mon Sep 17 00:00:00 2001
+From: TWL Build <build@traderswelfarelogistics.online>
+Date: Mon, 30 Nov 2026 13:11:32 +0000
+Subject: [PATCH 3/3] feat(cash): 5% commission, and a pause the rider actually
+ feels
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Two changes to the cash-on-delivery commission rule, both from the owner.
+
+1. The commission is 5%, and it is not the payment gateway's fee.
+
+   DEFAULT_COMMISSION_PCT drops from 20 to 5 (env default, example env, seeded
+   pricing rule, and the column default via a new migration). The two deductions
+   are now distinct everywhere a human reads them: on a cash job the rider owes
+   us 5% and there is no gateway fee at all; the admin finance screen keeps
+   "Commission kept" and "Gateway fees" as separate lines with a sentence saying
+   so, and documentation/CASH-COMMISSION.md spells the difference out before it
+   describes anything else.
+
+2. The pause is on the whole account, and it bites at accept.
+
+   It used to knock the rider offline and drop him out of dispatch, which hid
+   the consequence: he saw nothing arrive and had no idea why. Now a paused
+   rider signs in, goes online, and still receives offer alerts — ranked behind
+   every rider who can work, so he never costs a customer a rider — and the
+   refusal happens when he taps Accept: 403 CASH_COMMISSION_PAUSED carrying the
+   exact amount, which the app turns into a trip to /rider/cash with a banner
+   ("That job was not accepted…"). He pays, and the next offer is his; no staff
+   member and no sweep is involved.
+
+   The offer screen warns him before he taps, and the rider profile now carries
+   cashCommission { paused, owedKobo, jobs } so every rider screen can warn him
+   without another request. Dispatch ranks a paused rider CASH_PENALTY_KM behind,
+   the sweep no longer flips availability, and /rider/availability no longer
+   refuses a paused rider.
+
+Tests: backend 404/404 (35 files), including a rewritten pause test that proves
+go-online, offer-received, accept-refused-with-amount, release, and the next
+offer accepted. Frontend tsc + build clean. e2e/cash-owed.spec.ts green.
+
+Also: dump.rdb was committed by mistake in fb94b7e — untracked and gitignored.
+---
+ .env.example                                  |   2 +-
+ .gitignore                                    |   3 +
+ .../migration.sql                             |  13 ++
+ backend/prisma/schema.prisma                  |   2 +-
+ backend/prisma/seed-data/zones.ts             |   2 +-
+ backend/src/cash/cash-commission.service.ts   |  28 ++--
+ backend/src/config/env.config.ts              |   7 +-
+ backend/src/dispatch/dispatch.service.ts      |  56 +++++--
+ backend/src/riders/riders.module.ts           |   3 +-
+ backend/src/riders/riders.service.ts          |  39 +++--
+ backend/test/cash-commission.e2e.spec.ts      |  55 +++++--
+ documentation/CASH-COMMISSION.md              | 146 ++++++++++++++----
+ dump.rdb                                      | Bin 489 -> 0 bytes
+ frontend/src/hooks/useRider.ts                |  13 ++
+ frontend/src/pages/admin/FinancePage.tsx      |   6 +
+ frontend/src/pages/rider/CashOwedPage.tsx     |  13 +-
+ frontend/src/pages/rider/OffersPage.tsx       |  40 +++++
+ frontend/src/pages/rider/RiderHome.tsx        |   7 +-
+ 18 files changed, 350 insertions(+), 85 deletions(-)
+ create mode 100644 backend/prisma/migrations/20261130130000_commission_default_five_percent/migration.sql
+ delete mode 100644 dump.rdb
+
+diff --git a/.env.example b/.env.example
+index 20729ca..aaee18f 100644
+--- a/.env.example
++++ b/.env.example
+@@ -76,7 +76,7 @@ EMAIL_FROM=no-reply@example.com
+ STORAGE_DRIVER=LOCAL          # LOCAL | S3 | CLOUDINARY
+ STORAGE_LOCAL_DIR=./storage
+ 
+-DEFAULT_COMMISSION_PCT=20
++DEFAULT_COMMISSION_PCT=5
+ # Days a rider may hold the company's cash commission on a cash-on-delivery job
+ # before his account is paused automatically. Clearing the debt un-pauses him.
+ # 0 disables the automatic pause (the debt is still recorded and shown).
+diff --git a/.gitignore b/.gitignore
+index 590812c..a61d889 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -30,3 +30,6 @@ backups/
+ test-results/
+ playwright-report/
+ deploy/.env
++
++# Redis writes this into whatever directory it starts in — never ours to keep.
++dump.rdb
+diff --git a/backend/prisma/migrations/20261130130000_commission_default_five_percent/migration.sql b/backend/prisma/migrations/20261130130000_commission_default_five_percent/migration.sql
+new file mode 100644
+index 0000000..2d3fa18
+--- /dev/null
++++ b/backend/prisma/migrations/20261130130000_commission_default_five_percent/migration.sql
+@@ -0,0 +1,13 @@
++-- The company's commission is 5% of the delivery charge, by agreement. It is a
++-- separate charge from the payment gateway's fee: that one is booked to
++-- 5100_GATEWAY_FEES when a provider confirms a payment, and is never netted out of
++-- the rider's share.
++--
++-- This only changes the DEFAULT for pricing rules created from now on. A rule that
++-- is already live keeps its own rate on purpose: changing a rate that customers are
++-- being charged today is a pricing decision, not a deploy. Update it in
++-- Admin → Pricing (which versions the rule), or:
++--
++--   UPDATE pricing_rules SET default_commission_pct = 5 WHERE is_active;
++--
++ALTER TABLE "pricing_rules" ALTER COLUMN "defaultCommissionPct" SET DEFAULT 5;
+diff --git a/backend/prisma/schema.prisma b/backend/prisma/schema.prisma
+index 505fe65..c923398 100644
+--- a/backend/prisma/schema.prisma
++++ b/backend/prisma/schema.prisma
+@@ -1354,7 +1354,7 @@ model PricingRule {
+   waitingFeePerMinKobo   BigInt   @default(0)
+   additionalStopFeeKobo  BigInt   @default(0)
+   sameDaySurchargeKobo   BigInt   @default(0)
+-  defaultCommissionPct   Float    @default(20)
++  defaultCommissionPct   Float    @default(5)
+   roundToKobo            Int      @default(50)
+   createdById            String?  @db.Uuid
+   createdAt              DateTime @default(now())
+diff --git a/backend/prisma/seed-data/zones.ts b/backend/prisma/seed-data/zones.ts
+index 3e9a61f..8e1bd87 100644
+--- a/backend/prisma/seed-data/zones.ts
++++ b/backend/prisma/seed-data/zones.ts
+@@ -99,6 +99,6 @@ export const DEFAULT_PRICING = {
+   sameDaySurchargeKobo: N('500'),
+   waitingFeePerMinKobo: N('50'),
+   additionalStopFeeKobo: N('400'),
+-  defaultCommissionPct: 20,
++  defaultCommissionPct: 5,
+   roundToKobo: 50,
+ };
+diff --git a/backend/src/cash/cash-commission.service.ts b/backend/src/cash/cash-commission.service.ts
+index 50fd06a..1a7cc2d 100644
+--- a/backend/src/cash/cash-commission.service.ts
++++ b/backend/src/cash/cash-commission.service.ts
+@@ -505,9 +505,10 @@ export class CashCommissionService {
+    * release anyone who no longer owes anything. Idempotent: safe to run every
+    * minute, on every instance.
+    *
+-   * A rider mid-delivery is not yanked off the job — a customer's parcel in
+-   * transit matters more than the bookkeeping. He is blocked from *new* work and
+-   * paused the moment he tries to go back online.
++   * "Paused" here means one thing: he cannot ACCEPT a dispatch request. He can sign
++   * in, go online, browse, and — deliberately — he still receives offers, so the
++   * cost of not paying is visible rather than silent. A rider mid-delivery is never
++   * yanked off the job: a customer's parcel in transit outranks the bookkeeping.
+    */
+   async enforceGrace(now: Date = new Date()): Promise<{ paused: number; released: number }> {
+     if (this.graceDays <= 0) return { paused: 0, released: 0 };
+@@ -523,7 +524,7 @@ export class CashCommissionService {
+     for (const riderId of overdueRiderIds) {
+       const rider = await this.prisma.rider.findUnique({
+         where: { id: riderId },
+-        select: { id: true, cashBlockedAt: true, availability: true, userId: true },
++        select: { id: true, cashBlockedAt: true, userId: true },
+       });
+       if (!rider || rider.cashBlockedAt) continue;
+ 
+@@ -532,9 +533,16 @@ export class CashCommissionService {
+           where: { id: riderId },
+           data: {
+             cashBlockedAt: now,
+-            // Only ONLINE riders are flipped offline; a rider already on a job
+-            // keeps it and simply gets no new offers.
+-            ...(rider.availability === 'ONLINE' ? { availability: 'OFFLINE' as const } : {}),
++            /*
++             * He is NOT taken offline, and he is NOT hidden from dispatch — both
++             * would hide the consequence along with the debt. He keeps going online,
++             * he keeps receiving offer alerts (ranked behind riders who can work),
++             * and the wall is at accept: the app sends him to Cash owed with the
++             * amount he must pay. Missing one or two jobs is the incentive.
++             *
++             * A rider already on a delivery keeps it and finishes it; a commission
++             * debt is not a reason to strand a customer's parcel.
++             */
+           },
+         });
+         await tx.auditLog.create({
+@@ -681,8 +689,8 @@ export class CashCommissionService {
+   }
+ 
+   /**
+-   * Refusal text for anything that would put a blocked rider back to work.
+-   * Returns null when the rider is fine.
++   * The sentence a paused rider sees when he tries to accept a job. Returns null
++   * when he owes nothing, so callers can use it as a gate.
+    */
+   async workBlockReason(riderId: string): Promise<string | null> {
+     const rider = await this.prisma.rider.findUnique({
+@@ -697,6 +705,6 @@ export class CashCommissionService {
+     });
+     if (!rider?.cashBlockedAt) return null;
+     const owed = rider.cashCommissions.reduce((total, row) => total + row.amountKobo, 0n);
+-    return `Your account is paused because you are holding ${formatNaira(owed)} of the company's cash commission. Clear it and you can go online immediately.`;
++    return `Pay ${formatNaira(owed)} of outstanding cash commission to accept dispatch requests. You are holding company money from a cash delivery.`;
+   }
+ }
+diff --git a/backend/src/config/env.config.ts b/backend/src/config/env.config.ts
+index 6cfd126..da2ceeb 100644
+--- a/backend/src/config/env.config.ts
++++ b/backend/src/config/env.config.ts
+@@ -117,7 +117,12 @@ export const envSchema = z.object({
+     .default('true')
+     .transform((value) => value === 'true'),
+ 
+-  DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(20),
++  /**
++   * The company's cut of a delivery charge. 5% by agreement, as amended — and it is
++   * nothing to do with the payment gateway's fee, which is booked separately to
++   * `5100_GATEWAY_FEES` at the moment the provider confirms a payment.
++   */
++  DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(5),
+   /**
+    * Days a rider may hold the company's cash commission before his account is
+    * paused automatically. 0 disables the automatic pause entirely.
+diff --git a/backend/src/dispatch/dispatch.service.ts b/backend/src/dispatch/dispatch.service.ts
+index e99ab1d..420d5fb 100644
+--- a/backend/src/dispatch/dispatch.service.ts
++++ b/backend/src/dispatch/dispatch.service.ts
+@@ -54,6 +54,12 @@ const RADIUS_SCHEDULE_KM = DEFAULT_RADIUS_SCHEDULE_KM;
+  *      per (delivery, rider), so the engine edits the existing row instead of
+  *      duplicating it, and each round skips the riders asked in the previous one.
+  */
++/**
++ * Ranking penalty for a rider paused over unpaid cash commission. Larger than any
++ * plausible distance, so a paused rider is never chosen ahead of one who can work.
++ */
++const CASH_PENALTY_KM = 5_000;
++
+ @Injectable()
+ export class DispatchService {
+   private readonly logger = new Logger(DispatchService.name);
+@@ -341,16 +347,26 @@ export class DispatchService {
+         branchId: delivery.branchId,
+         approvalStatus: 'APPROVED',
+         availability: 'ONLINE',
+-        // A rider holding unpaid company commission is not offered work, even if
+-        // something left him marked ONLINE. The money rule beats the availability
+-        // flag, because the flag is only a cache of what he tapped last.
+-        cashBlockedAt: null,
++        /*
++         * A rider holding unpaid commission is deliberately STILL a candidate.
++         *
++         * The whole point of the pause is that he feels it: the offer arrives, he
++         * taps accept, and he is sent to the page where he can pay. Hiding him from
++         * dispatch would hide the consequence, and a rider who never sees the work
++         * he is missing has no reason to clear the debt.
++         *
++         * What he must never do is take an offer slot away from a rider who can
++         * actually work, so `reachKm` is heavily penalised below and the batch fills
++         * with available riders first.
++         */
+         user: { status: 'ACTIVE' },
+         ...(excludeRiderIds.length > 0 ? { id: { notIn: excludeRiderIds } } : {}),
+       },
+       select: {
+         id: true,
+         serviceZoneId: true,
++        /** Paused for unpaid cash commission: offered work, refused at accept. */
++        cashBlockedAt: true,
+         serviceZone: { select: { centerLat: true, centerLng: true } },
+         user: { select: { phone: true } },
+         locations: { orderBy: { recordedAt: 'desc' }, take: 1, select: { lat: true, lng: true, recordedAt: true } },
+@@ -386,18 +402,27 @@ export class DispatchService {
+         const distanceKm = from ? haversineKm(from, pickup) : Number.POSITIVE_INFINITY;
+         const pingPenalty = hasFreshPing ? 0 : 25;
+         const zonePenalty = delivery.serviceZoneId && rider.serviceZoneId !== delivery.serviceZoneId ? 3 : 0;
++        /*
++         * A paused rider is ranked behind every rider who can work, by more than the
++         * widest possible penalty, so he only ever sees an offer when nobody else is
++         * left to ask. He still sees it — that is the point — but he never costs a
++         * customer a working rider.
++         */
++        const cashPenalty = rider.cashBlockedAt ? CASH_PENALTY_KM : 0;
+ 
+         return {
+           riderId: rider.id,
+           phone: rider.user.phone,
+           distanceKm: Number.isFinite(distanceKm) ? Math.round(distanceKm * 100) / 100 : null,
+-          reachKm: distanceKm + pingPenalty + zonePenalty,
++          reachKm: distanceKm + pingPenalty + zonePenalty + cashPenalty,
++          cashBlocked: Boolean(rider.cashBlockedAt),
+           score: {
+             distanceToPickupKm: Number.isFinite(distanceKm) ? Math.round(distanceKm * 100) / 100 : null,
+             lastPingAgeMinutes: latest ? Math.round((Date.now() - latest.recordedAt.getTime()) / 60000) : null,
+             sameZone: !zonePenalty,
+             pingPenalty,
+             zonePenalty,
++            cashPenalty,
+           },
+         };
+       })
+@@ -677,17 +702,26 @@ export class DispatchService {
+     if (!assignment || assignment.riderId !== riderId) throw AppError.notFound('Offer');
+ 
+     /*
+-     * Belts and braces: a paused rider should never have received an offer, but an
+-     * offer that was already on his phone when the pause fired would otherwise let
+-     * him take one more job. The debt rule wins.
++     * THE WALL AT ACCEPT.
++     *
++     * A rider paused over unpaid cash commission still receives offers — that is
++     * deliberate, and it is the whole incentive: he sees the job, taps accept, and
++     * is told the exact amount he is holding. The app turns this refusal into a
++     * trip to the payment screen, so the debt is in front of him at the moment it
++     * costs him something.
+      */
+-    const rider = await this.prisma.rider.findUnique({
++    const blocked = await this.prisma.rider.findUnique({
+       where: { id: riderId },
+       select: { cashBlockedAt: true },
+     });
+-    if (rider?.cashBlockedAt) {
++    if (blocked?.cashBlockedAt) {
++      const owed = await this.prisma.riderCashCommission.aggregate({
++        where: { riderId, status: 'OUTSTANDING' },
++        _sum: { amountKobo: true },
++      });
++      const amount = formatNaira(owed._sum.amountKobo ?? 0n);
+       throw AppError.forbidden(
+-        'Your account is paused while you are holding unpaid company cash commission. Clear it in Cash owed, then try again.',
++        `Pay ${amount} of outstanding cash commission to accept jobs. You are holding company money from a cash delivery — open Cash owed to clear it.`,
+         'CASH_COMMISSION_PAUSED',
+       );
+     }
+diff --git a/backend/src/riders/riders.module.ts b/backend/src/riders/riders.module.ts
+index 5ededa6..a3e4512 100644
+--- a/backend/src/riders/riders.module.ts
++++ b/backend/src/riders/riders.module.ts
+@@ -1,5 +1,4 @@
+ import { Module } from '@nestjs/common';
+-import { CashCommissionModule } from '../cash/cash-commission.module';
+ import { RidersController } from './riders.controller';
+ import { RidersService } from './riders.service';
+ import { AdminRidersController } from './admin-riders.controller';
+@@ -10,7 +9,7 @@ import { TrackingModule } from '../tracking/tracking.module';
+ 
+ @Module({
+   // Riders upload documents, staff read them back: both need the private store.
+-  imports: [StorageModule, DispatchModule, TrackingModule, CashCommissionModule],
++  imports: [StorageModule, DispatchModule, TrackingModule],
+   controllers: [RidersController, AdminRidersController],
+   providers: [RidersService, AdminRidersService],
+   exports: [RidersService],
+diff --git a/backend/src/riders/riders.service.ts b/backend/src/riders/riders.service.ts
+index 9280f0c..2d173ca 100644
+--- a/backend/src/riders/riders.service.ts
++++ b/backend/src/riders/riders.service.ts
+@@ -5,7 +5,6 @@ import { AppError } from '../common/errors/app-error';
+ import { StorageService } from '../storage/storage.service';
+ import { DispatchService } from '../dispatch/dispatch.service';
+ import { TrackingService } from '../tracking/tracking.service';
+-import { CashCommissionService } from '../cash/cash-commission.service';
+ 
+ /** Documents a rider must have approved before they may go online. */
+ export const REQUIRED_DOCUMENTS = ['NIN', 'DRIVERS_LICENCE', 'VEHICLE_REGISTRATION'] as const;
+@@ -29,7 +28,6 @@ export class RidersService {
+     private readonly storage: StorageService,
+     private readonly dispatch: DispatchService,
+     private readonly tracking: TrackingService,
+-    private readonly cashCommission: CashCommissionService,
+   ) {}
+ 
+   async profile(riderId: string) {
+@@ -45,7 +43,19 @@ export class RidersService {
+     });
+     if (!rider) throw AppError.notFound('Rider');
+ 
+-    const [earnings] = await Promise.all([this.earningsSummary(riderId)]);
++    /*
++     * The cash-commission state travels with the profile so every rider screen can
++     * warn him without another request. A paused rider is told the amount he must
++     * pay on the way in, not after an offer has already been rejected.
++     */
++    const [earnings, cashOwed] = await Promise.all([
++      this.earningsSummary(riderId),
++      this.prisma.riderCashCommission.aggregate({
++        where: { riderId, status: 'OUTSTANDING' },
++        _sum: { amountKobo: true },
++        _count: { _all: true },
++      }),
++    ]);
+     const approvedTypes = new Set(
+       rider.documents.filter((doc) => doc.status === 'APPROVED').map((doc) => doc.docType),
+     );
+@@ -84,6 +94,18 @@ export class RidersService {
+         missingDocuments.length === 0 &&
+         rider.user.status === 'ACTIVE',
+       earnings,
++      /**
++       * Commission he is holding for the company after a cash delivery.
++       * `paused` is the account-wide pause: while it is true he can sign in, go
++       * online and receive offers, but every attempt to accept is refused until the
++       * debt is cleared.
++       */
++      cashCommission: {
++        paused: Boolean(rider.cashBlockedAt),
++        pausedAt: rider.cashBlockedAt,
++        owedKobo: (cashOwed._sum.amountKobo ?? 0n).toString(),
++        jobs: cashOwed._count._all,
++      },
+     };
+   }
+ 
+@@ -125,14 +147,11 @@ export class RidersService {
+       throw AppError.forbidden('Your account is not active. Contact support.');
+     }
+     /*
+-     * The cash-commission pause. Checked here — not only in dispatch — because a
+-     * rider who can go "online" and then receives nothing will file a support
+-     * ticket; a refusal with a reason tells him exactly what to pay and where.
++     * A rider who is paused over unpaid cash commission is NOT stopped here.
++     * Going online and seeing the offers he cannot take is the point: the pause is
++     * felt at accept (dispatch refuses, and the app walks him to the payment page).
++     * Blocking the toggle as well would just look like a broken app.
+      */
+-    const cashBlock = await this.cashCommission.workBlockReason(riderId);
+-    if (cashBlock) {
+-      throw AppError.forbidden(cashBlock, 'CASH_COMMISSION_PAUSED');
+-    }
+     const approved = new Set(
+       rider.documents.filter((doc) => doc.status === 'APPROVED').map((doc) => doc.docType),
+     );
+diff --git a/backend/test/cash-commission.e2e.spec.ts b/backend/test/cash-commission.e2e.spec.ts
+index 7105339..b56a7f6 100644
+--- a/backend/test/cash-commission.e2e.spec.ts
++++ b/backend/test/cash-commission.e2e.spec.ts
+@@ -261,10 +261,9 @@ describe('cash-on-delivery commission', () => {
+ 
+   /* ────────────────── 4. the automatic pause ────────────────── */
+ 
+-  it('pauses the account when the debt is overdue, blocks work, and un-pauses itself on payment', async () => {
+-    // Documents approved, so the only thing standing between him and going online
+-    // is the debt — which is exactly what this test is about.
+-    const { rider, debt } = await riderWithCashJob({ withDocuments: true });
++  it('pauses the account, lets him keep seeing offers, refuses every accept, and lifts the moment he pays', async () => {
++    // Documents approved, so the only thing standing between him and a job is the debt.
++    const { rider } = await riderWithCashJob({ withDocuments: true });
+ 
+     // Two weeks later: still unpaid.
+     const later = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+@@ -273,23 +272,41 @@ describe('cash-on-delivery commission', () => {
+ 
+     const paused = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
+     expect(paused.cashBlockedAt).not.toBeNull();
+-    // Going online is refused, in words the rider can act on.
+-    expect(paused.availability).not.toBe('ONLINE');
+ 
+-    const goOnline = await request(app.getHttpServer())
++    // The pause is NOT a lockout: he can still go online, because the point is that
++    // he sees the work he is losing rather than a dead app.
++    await request(app.getHttpServer())
+       .post('/api/v1/rider/availability')
+       .set(as(rider.accessToken))
+       .send({ availability: 'ONLINE' })
++      .expect(201);
++
++    // The offer arrives like any other…
++    const customer = await registerAndActivateCustomer(app);
++    await book(customer.accessToken);
++    const offers = await request(app.getHttpServer())
++      .get('/api/v1/rider/offers')
++      .set(as(rider.accessToken))
++      .expect(200);
++    expect(offers.body.length).toBeGreaterThanOrEqual(1);
++    const offer = offers.body[0] as { assignmentId: string };
++
++    // …and the wall is at accept, with a sentence naming the amount.
++    const refused = await request(app.getHttpServer())
++      .post(`/api/v1/rider/offers/${offer.assignmentId}/accept`)
++      .set(as(rider.accessToken))
+       .expect(403);
+-    expect(goOnline.body.error.code).toBe('CASH_COMMISSION_PAUSED');
+-    expect(goOnline.body.error.message).toContain('commission');
++    expect(refused.body.error.code).toBe('CASH_COMMISSION_PAUSED');
++    expect(refused.body.error.message).toMatch(/commission/i);
++    expect(refused.body.error.message).toMatch(/₦|NGN/);
+ 
+-    const summary = await request(app.getHttpServer())
+-      .get('/api/v1/rider/cash')
++    // The dashboard agrees, so the app can warn him before he taps anything.
++    const profile = await request(app.getHttpServer())
++      .get('/api/v1/rider/profile')
+       .set(as(rider.accessToken))
+       .expect(200);
+-    expect(summary.body.blocked).toBe(true);
+-    expect(summary.body.message).toContain('Paused');
++    expect(profile.body.cashCommission.paused).toBe(true);
++    expect(BigInt(profile.body.cashCommission.owedKobo)).toBeGreaterThan(0n);
+ 
+     // Once is enough: the sweep is idempotent and does not re-pause him.
+     expect((await cash.enforceGrace(later)).paused).toBe(0);
+@@ -305,11 +322,16 @@ describe('cash-on-delivery commission', () => {
+     const released = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
+     expect(released.cashBlockedAt).toBeNull();
+ 
+-    // And he can go back to work immediately.
++    // And the very next offer is his to take — no waiting for a sweep, no staff.
++    await book(customer.accessToken);
++    const fresh = await request(app.getHttpServer())
++      .get('/api/v1/rider/offers')
++      .set(as(rider.accessToken))
++      .expect(200);
++    const next = fresh.body.at(-1) as { assignmentId: string };
+     await request(app.getHttpServer())
+-      .post('/api/v1/rider/availability')
++      .post(`/api/v1/rider/offers/${next.assignmentId}/accept`)
+       .set(as(rider.accessToken))
+-      .send({ availability: 'ONLINE' })
+       .expect(201);
+ 
+     const after = await request(app.getHttpServer())
+@@ -321,7 +343,6 @@ describe('cash-on-delivery commission', () => {
+     expect(after.body.blocked).toBe(false);
+     expect(after.body.debts[0].paymentReference).toBe('UBA-77120');
+     expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(0n);
+-    expect(debt.amountKobo).toBeGreaterThan(0n);
+   });
+ 
+   it('never pauses a rider inside the grace period', async () => {
+diff --git a/documentation/CASH-COMMISSION.md b/documentation/CASH-COMMISSION.md
+index bac699b..f950fed 100644
+--- a/documentation/CASH-COMMISSION.md
++++ b/documentation/CASH-COMMISSION.md
+@@ -8,6 +8,29 @@ account pauses and un-pauses itself.
+ 
+ ---
+ 
++## 0. The rate, and the fee it is NOT
++
++**The commission is 5% of the delivery charge.** (`DEFAULT_COMMISSION_PCT=5`; a rider
++with his own `commissionRatePct` keeps that rate instead. An admin can also version a
++pricing rule, but the env var is what the dispatcher actually charges unless a rider
++carries an override.)
++
++**It is not the payment gateway's fee, and the two are never added together, netted
++off each other, or shown as one number.**
++
++| | Commission (5%) | Gateway fee |
++| --- | --- | --- |
++| Who takes it | us | Paystack / Flutterwave |
++| When | on every delivery, cash or prepaid | only on a payment that goes through a gateway |
++| Account | `5000_RIDER_COMMISSION_COST` (rider side) / revenue side | `5100_GATEWAY_FEES` |
++| On a cash job | the rider owes it to us — the debt in this document | **nothing** — no gateway was involved |
++| Where staff see it | Finance → "Commission kept" | Finance → "Gateway fees" |
++
++A cash-on-delivery job has a 5% commission debt and **no** gateway fee at all. A
++prepaid job has both lines in the books and neither is the other.
++
++---
++
+ ## 1. The rule, in one paragraph
+ 
+ Every cash job creates a **debt the rider owes the company**: one
+@@ -76,34 +99,53 @@ AVAILABLE → PAID` through the withdrawal flow.
+ Cash owed with a warning toast, instead of the usual "you earned ₦X" — because on a
+ cash job he has already been paid, and telling him otherwise is a lie.
+ 
+-**Overview.** A card shows the running total owed; if the pause has fired, a red banner
+-says exactly what to pay to get back to work.
++**Overview.** A card shows the running total owed; once the pause has fired, a red
++banner says the amount and that offers will keep coming but cannot be accepted.
++
++**Offers.** A warning banner across the top, plus the accept refusal that walks him to
++Cash owed (see §4).
+ 
+ ---
+ 
+-## 4. The grace period and the pause
++## 4. The grace period and the account-wide pause
+ 
+ `CashCommissionScheduler` runs the same way as the earnings sweep: once at boot, then
+-every 60 seconds (`CASH_COMMISSION_SCHEDULER=off` disables it), and lazily on the read
+-paths.
+-
+-* **Pause:** every rider with an `OUTSTANDING` debt past its `dueAt` is paused:
+-  `riders.cashBlockedAt` is stamped and, if he was `ONLINE`, he is set `OFFLINE`.
+-* A rider **mid-delivery keeps the job** — a customer's parcel in transit outranks
+-  bookkeeping. He is blocked from new work instead.
+-* **Blocked means blocked in three places:** `/rider/availability` refuses `ONLINE`
+-  with `CASH_COMMISSION_PAUSED` and a sentence naming the amount; the dispatcher's
+-  candidate query excludes `cashBlockedAt` riders; accepting an offer that was already
+-  on his phone is refused too.
+-* **Release:** settling the last debt clears `cashBlockedAt` in the same transaction
+-  and logs it. Nothing else is required — he taps "Go online" and he is back.
++every 60 seconds (`CASH_COMMISSION_SCHEDULER=off` disables it).
++
++**What "paused" means: he cannot accept a job.** Nothing else. He can sign in, see his
++earnings and his documents, go online, browse, and — deliberately — he still receives
++offer alerts. The wall is at *accept*.
++
++| While paused | Result |
++| --- | --- |
++| Sign in | allowed |
++| Go online (`/rider/availability`) | **allowed** — the toggle is not a lie |
++| Receive an offer alert (push / SMS / on screen) | **allowed** — he sees the job he is losing |
++| Appear first in dispatch ranking | **no** — every rider who can work is ranked ahead of him |
++| Accept an offer | **refused**, `403 CASH_COMMISSION_PAUSED`, with the amount he must pay |
++| Finish a job already in his hands | allowed — a customer's parcel outranks the books |
++
++**The detour is the point.** When he taps accept and is refused, the rider app does not
++just print a red toast: it moves him to **Cash owed** (`/rider/cash?from=offer`) with the
++outstanding amount at the top and a banner — *"That job was not accepted. You tapped
++accept, but the company's commission on your cash deliveries is still unpaid. Pay it and
++the next offer is yours to take."* Missing one or two jobs is the incentive to pay;
++hiding the work from him would remove it.
++
++The offer screen carries the same warning before he taps, so a rider is never surprised:
++*"Pay ₦796.50 to accept jobs — offers will keep arriving, but you cannot accept one until
++it is cleared."*
++
++* **Pause:** every rider with an `OUTSTANDING` debt past its `dueAt` gets
++  `riders.cashBlockedAt` stamped, an audit row, and a push pointing at `/rider/cash`.
++  His `availability` is **not** changed — see the table above.
++* **Release:** settling the last debt clears `cashBlockedAt` in the same transaction and
++  logs it. The very next offer is his to take; no staff member and no sweep is involved.
+ * `CASH_COMMISSION_GRACE_DAYS=0` switches the automatic pause off while keeping the
+   debt, the screen and the manual tools.
+ 
+-`dueAt` is stored per debt at the moment it is created, so changing the setting can
+-never move a deadline a rider is already racing.
+-
+----
++`dueAt` is stored per debt at the moment it is created, so changing the setting can never
++move a deadline a rider is already racing.
+ 
+ ## 5. Why a declared transfer credits "clearing" and not the bank
+ 
+@@ -153,11 +195,11 @@ A rider cannot reach any of these; a support agent cannot wipe a debt.
+ | --- | --- | --- |
+ | `CASH_COMMISSION_GRACE_DAYS` | `7` | days before an unpaid debt pauses the account; `0` = never |
+ | `CASH_COMMISSION_SCHEDULER` | on | `off` stops the automatic pause/release, keeps everything else |
+-| `DEFAULT_COMMISSION_PCT` | `20` | the rate itself (a rider's own `commissionRatePct` wins) |
++| `DEFAULT_COMMISSION_PCT` | `5` | the commission rate (a rider's own `commissionRatePct` wins) |
+ 
+-> The platform's seeded default is 20%; set `DEFAULT_COMMISSION_PCT=5` if 5% is the
+-> agreed rate. The debt is always the commission actually applied to that job, so
+-> changing the rate changes future debts only.
++The debt is always the commission actually applied to that job, so changing the rate
++changes future debts only. Changing it does **not** touch a rider's past debts, and it
++does not touch the gateway fee, which is whatever Paystack/Flutterwave charge.
+ 
+ ---
+ 
+@@ -166,9 +208,61 @@ A rider cannot reach any of these; a support agent cannot wipe a debt.
+ `backend/test/cash-commission.e2e.spec.ts` (7 tests) covers: the debt and its amount;
+ the receivable in the ledger; the offset path and the reduced withdrawable balance; the
+ insufficient-balance refusal; the declared transfer landing in clearing rather than the
+-bank; the automatic pause, the go-online refusal, idempotency, and the automatic
+-release; no pause inside the grace window; and the finance totals.
++bank; the account-wide pause (still allowed to go online, **still receives the offer**,
++accept refused with the amount, idempotent sweep), the automatic release, and the next
++offer being accepted straight afterwards; no pause inside the grace window; and the
++finance totals.
+ 
+ `backend/test/payments.e2e.spec.ts` and `backend/test/dispatch.e2e.spec.ts` assert the
+ `PAID_IN_CASH` earning and the debt at completion. `e2e/cash-owed.spec.ts` checks the
+ rider's screen in a real browser.
++
++---
++
++## 9. Applying this to a live database
++
++The four migrations ship in `backend/prisma/migrations/`:
++
++```
++20261130120000_earning_status_cash
++20261130120100_rider_cash_commission
++20261130120200_adjustment_system_recorder
++20261130130000_commission_default_five_percent
++```
++
++**Nothing runs them for you on the API container's boot.** `deploy/Dockerfile.api` ends
++in `node dist/main.js`; the comment in that file says so, and the migrations are applied
++by a separate one-shot compose service instead:
++
++```bash
++docker compose up -d migrate     # runs `prisma migrate deploy`, prints, exits 0
++docker compose up -d api         # only then start/replace the API
++```
++
++On a managed host (Northflank and the like) the equivalent is a one-off job or a
++release step in the same image:
++
++```bash
++cd backend && npx prisma migrate deploy
++```
++
++`prisma migrate deploy` is safe to re-run: already-applied migrations are skipped by
++name. It never drops data and never prompts.
++
++**If the database is Supabase** (you turned the Supabase app on), the statement above is
++unchanged in substance but the *connection* matters:
++
++* run the command with `DATABASE_URL` pointing at the **direct** connection
++  (`db.<ref>.supabase.co:5432`) if you have it, otherwise the **session pooler**
++  (`...pooler.supabase.com:5432`), and append `?sslmode=require`;
++* do **not** use the transaction pooler (`:6543`) for migrations — Prisma needs a
++  session for DDL and advisory locks;
++* there is no "apply on deploy" button in Supabase. Either run `prisma migrate deploy`
++  yourself (locally against the Supabase URL, or as a one-off job), or paste the four
++  `migration.sql` files into the Supabase SQL editor **in name order** — the second
++  option skips Prisma's `_prisma_migrations` bookkeeping, so pick one and stay with it.
++
++**Changing the rate on an existing database.** `DEFAULT_COMMISSION_PCT=5` is a code/env
++default, not a data change: it applies from the next process start, to jobs priced after
++it. Old debts keep the amount that was actually charged. If a rider carries an explicit
++`commissionRatePct`, that still wins — clear it, or set it to 5, in Admin → Riders.
+diff --git a/dump.rdb b/dump.rdb
+deleted file mode 100644
+index 21530ab427be2addd0ed512d65ba7a6de6321ad0..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+literal 489
+zcmZwDu}&O83<lu60v$w(py4GDi|nyycIGMyC`cKQQjgbOSl|S@+aNj=Mbx}Qo+9Om
+zr{FPCZ&1QWlw51+^Z(mlkB?4H0nm+G3)6mC-`Qd#9>9ScKfMp6AC{}baibmjxjkQ8
+ze!dzvzb{Sexy_&d`0Z-k%r{*vd1<TaU-fr7ef2Nr`@betRqZYEVAuV;A7<1AbX|-D
+zK8m=&LW&j@qXcaQSCiMBvzvG3OOe|=v=_5{ZHvKlrW~>*2Q?*=njMtD7NE|IfiuR&
+zQ7#*%KdwFmCy&gW8kG)R6QXI$;IUPT-eKm#p4Kr*=#wRbjsV3IM@T5D4p|vOVL#Wf
+zF0|q^kp@5{$7;$*poj^}3$(EP-P;c(H8d2t97&1LgX9nd2m^qyL$ku}*QGH*2&qYo
+bor&`~x-R+DWHJ_JSWW(?-(McSO&`-6d)b(a
+
+diff --git a/frontend/src/hooks/useRider.ts b/frontend/src/hooks/useRider.ts
+index 696f359..05a17c3 100644
+--- a/frontend/src/hooks/useRider.ts
++++ b/frontend/src/hooks/useRider.ts
+@@ -53,6 +53,19 @@ export interface RiderProfile {
+   missingDocuments: DocumentType[];
+   canGoOnline: boolean;
+   earnings: EarningsSummary;
++  /**
++   * Commission he is holding for the company after a cash delivery.
++   *
++   * `paused` is account-wide: while it is true he can sign in, go online and see
++   * offers, but accepting one is refused until he pays. The pause is deliberately
++   * *not* a lockout — the point is that he feels the work he is missing.
++   */
++  cashCommission: {
++    paused: boolean;
++    pausedAt: string | null;
++    owedKobo: string;
++    jobs: number;
++  };
+ }
+ 
+ export interface Offer {
+diff --git a/frontend/src/pages/admin/FinancePage.tsx b/frontend/src/pages/admin/FinancePage.tsx
+index 03a6acf..1062466 100644
+--- a/frontend/src/pages/admin/FinancePage.tsx
++++ b/frontend/src/pages/admin/FinancePage.tsx
+@@ -177,6 +177,12 @@ function OverviewTab({
+             <CardBody className="space-y-2.5 text-sm">
+               <Row label="Accrued to riders (gross)" value={formatKobo(data.riders.grossKobo)} />
+               <Row label="Commission kept" value={formatKobo(data.riders.commissionKobo)} />
++              {/*
++                Two different deductions, and staff must never read one as the other:
++                this is OUR cut of the delivery charge; the gateway's fee is a separate
++                line above, kept by Paystack/Flutterwave, and never netted out of here.
++              */}
++              <p className=" -mt-1 text-xs text-ink-500">Our cut of each delivery charge — gateway fees are separate.</p>
+               <Row label="Paid out" value={data.riders.paidOutFormatted} />
+               <Row label="Queued for approval" value={data.riders.pendingValueFormatted} strong />
+             </CardBody>
+diff --git a/frontend/src/pages/rider/CashOwedPage.tsx b/frontend/src/pages/rider/CashOwedPage.tsx
+index d222baf..f4a2f77 100644
+--- a/frontend/src/pages/rider/CashOwedPage.tsx
++++ b/frontend/src/pages/rider/CashOwedPage.tsx
+@@ -1,5 +1,5 @@
+ import { useState } from 'react';
+-import { Link } from 'react-router-dom';
++import { Link, useSearchParams } from 'react-router-dom';
+ import { PortalShell } from '../../layouts/PortalShell';
+ import {
+   Alert,
+@@ -42,6 +42,9 @@ export default function CashOwedPage() {
+   const settle = useSettleCashFromEarnings();
+   const declare = useDeclareCashPayment();
+   const { notify } = useToast();
++  const [searchParams] = useSearchParams();
++  /** He was sent here from an offer he tapped accept on — say so, plainly. */
++  const cameFromOffer = searchParams.get('from') === 'offer';
+ 
+   const [reference, setReference] = useState('');
+   const [showTransfer, setShowTransfer] = useState(false);
+@@ -58,7 +61,7 @@ export default function CashOwedPage() {
+         description:
+           result.stillOwingKobo === '0'
+             ? 'You owe the company nothing now.' +
+-              (result.unblocked ? ' Your account is active again — go online when you are ready.' : '')
++              (result.unblocked ? ' You can accept dispatch requests again from your next offer.' : '')
+             : `You still owe ${result.formatted.stillOwing}.`,
+       });
+     } catch (error) {
+@@ -123,6 +126,12 @@ export default function CashOwedPage() {
+           </p>
+         </div>
+ 
++        {cameFromOffer && data.blocked && (
++          <Alert tone="warning" title="That job was not accepted">
++            You tapped accept, but the company’s commission on your cash deliveries is still unpaid. Pay it and the
++            next offer is yours to take.
++          </Alert>
++        )}
+         {data.blocked && (
+           <Alert tone="danger" title="Your account is paused">
+             {data.message}
+diff --git a/frontend/src/pages/rider/OffersPage.tsx b/frontend/src/pages/rider/OffersPage.tsx
+index 600bd4d..9d9affe 100644
+--- a/frontend/src/pages/rider/OffersPage.tsx
++++ b/frontend/src/pages/rider/OffersPage.tsx
+@@ -18,6 +18,7 @@ import { OfferCountdown } from '../../components/OfferCountdown';
+ import { LIVE_EVENTS, useLiveEvent } from '../../lib/live';
+ import { RIDER_NAV } from './nav';
+ import { useApiError } from '../../contexts/AuthContext';
++import { ApiError } from '../../lib/api';
+ import {
+   useAcceptOffer,
+   useCounterOffer,
+@@ -41,6 +42,15 @@ export default function OffersPage() {
+   const [askingId, setAskingId] = useState<string | null>(null);
+   const [askAmount, setAskAmount] = useState('');
+ 
++  /**
++   * The cash-commission pause, as the profile reports it. A paused rider still sees
++   * offers — that is the incentive — so this banner is the thing that tells him why
++   * every accept is about to be refused, before he taps.
++   */
++  const cashPaused = profile.data?.cashCommission.paused ?? false;
++  const cashOwedKobo = profile.data?.cashCommission.owedKobo ?? '0';
++  const cashOwedText = `₦${(Number(cashOwedKobo) / 100).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
++
+   /**
+    * Live offers. The push only carries enough to announce the job; the list itself
+    * comes from the API, so the screen can never show an offer the server would refuse.
+@@ -72,6 +82,21 @@ export default function OffersPage() {
+       // Straight into the thread: the two of them can talk before either moves.
+       navigate(`/rider/deliveries/${offer.delivery.id}/chat`);
+     } catch (error) {
++      /*
++       * The pause, in the only place it bites. He tapped accept on a real job and
++       * cannot take it, so the app does not just print an error — it takes him to
++       * the page where he can pay, with the amount already in front of him. That
++       * detour is the incentive; a red toast would be easy to ignore.
++       */
++      if (error instanceof ApiError && error.code === 'CASH_COMMISSION_PAUSED') {
++        notify({
++          tone: 'warning',
++          title: 'Pay your cash commission to accept jobs',
++          description: error.userMessage,
++        });
++        navigate('/rider/cash?from=offer');
++        return;
++      }
+       // Losing the race is expected behaviour, not a bug: another rider took it first.
+       notify({ tone: 'error', title: 'Offer no longer available', description: useApiError(error) ?? 'It was taken by another rider or has expired.' });
+       await offers.refetch();
+@@ -173,6 +198,21 @@ export default function OffersPage() {
+           </Button>
+         </div>
+ 
++        {cashPaused && (
++          <Alert
++            tone="danger"
++            title={`Pay ${cashOwedText} to accept jobs`}
++            action={
++              <Link to="/rider/cash">
++                <Button size="sm">Pay now</Button>
++              </Link>
++            }
++          >
++            You are holding {cashOwedText} of company commission from a cash delivery. Offers will keep arriving,
++            but you cannot accept one until it is cleared — and another rider will take it.
++          </Alert>
++        )}
++
+         {offers.isError && <ErrorState title="Could not load offers" onRetry={() => void offers.refetch()} />}
+ 
+         {offers.data?.length === 0 && (
+diff --git a/frontend/src/pages/rider/RiderHome.tsx b/frontend/src/pages/rider/RiderHome.tsx
+index ad26275..b809bf9 100644
+--- a/frontend/src/pages/rider/RiderHome.tsx
++++ b/frontend/src/pages/rider/RiderHome.tsx
+@@ -112,14 +112,15 @@ export default function RiderHome() {
+         {cashBlocked && cash.data && (
+           <Alert
+             tone="danger"
+-            title="Your account is paused — cash commission unpaid"
++            title="You cannot accept jobs — cash commission unpaid"
+             action={
+               <Link to="/rider/cash">
+-                <Button size="sm">Clear it</Button>
++                <Button size="sm">Pay now</Button>
+               </Link>
+             }
+           >
+-            {cash.data.message}
++            {cash.data.message} Offers will still arrive on your phone; each one will be taken by another rider until
++            this is paid.
+           </Alert>
+         )}
+ 
+-- 
+2.47.3
+

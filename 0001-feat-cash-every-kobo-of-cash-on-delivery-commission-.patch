@@ -1,0 +1,3239 @@
+From bfedc1881b02a5735b4180555031c649ad8013ff Mon Sep 17 00:00:00 2001
+From: TWL <dev@traderswelfarelogistics.online>
+Date: Mon, 30 Nov 2026 12:21:31 +0000
+Subject: [PATCH 1/3] feat(cash): every kobo of cash-on-delivery commission is
+ now a debt the rider can see, and an automatic pause if he keeps it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A cash job used to post the whole bill to CASH_CLEARING as if the company had
+received the money, and credit the rider's net earnings as withdrawable. Both
+were wrong: the rider collects at the door, so he already has his share, and
+the company's commission is sitting in his pocket. Nothing recorded it, so
+nothing could collect it.
+
+Cash-on-delivery completion now books:
+
+  Dr 1100_RIDER_CASH_RECEIVABLE  commission   (money of ours in his hand)
+  Dr 5000_RIDER_COMMISSION_COST  net          (his share, paid at the door)
+  Cr 4000/4100 revenue           whole bill
+
+and writes the earning as PAID_IN_CASH, which can never enter the withdrawal
+queue, plus one RiderCashCommission row per job with an amount and a due date.
+
+The rider sees /rider/cash: what he owes, which job, when it is due, and two
+ways to clear it — net it off earnings we already hold (a negative adjustment,
+so he cannot settle and withdraw the same kobo), or declare a bank transfer
+with a reference. Declarations debit CASH_CLEARING, never the bank, because a
+rider saying he paid is not a reconciliation; staff match it later, or record a
+cash handover or a write-off from the new finance tab.
+
+CashCommissionScheduler pauses the account after CASH_COMMISSION_GRACE_DAYS
+(7 by default) unpaid: cashBlockedAt is stamped, an ONLINE rider is set
+OFFLINE, /rider/availability refuses with CASH_COMMISSION_PAUSED, the
+dispatcher stops offering and accept() refuses. Settling the last debt clears
+the flag in the same transaction, so the rider is un-paused by paying, not by
+asking. A rider mid-delivery keeps his job — the parcel outranks the books.
+
+Tests: 8 new (404 total, 35 files, green at 4 workers as well), covering the
+receivable, the offset, the insufficient-balance refusal, clearing vs bank,
+the pause, the go-online refusal, idempotency, the automatic release, and the
+finance totals. e2e/cash-owed.spec.ts checks the screen in a browser.
+---
+ .env.example                                  |   4 +
+ .../migration.sql                             |  10 +
+ .../migration.sql                             |  36 +
+ .../migration.sql                             |   3 +
+ backend/prisma/schema.prisma                  |  62 +-
+ backend/prisma/seed-data/ledger.ts            |   1 +
+ backend/src/app.module.ts                     |   2 +
+ backend/src/cash/admin-cash.controller.ts     |  64 ++
+ .../src/cash/cash-commission.controller.ts    |  81 ++
+ backend/src/cash/cash-commission.module.ts    |  20 +
+ backend/src/cash/cash-commission.scheduler.ts |  79 ++
+ backend/src/cash/cash-commission.service.ts   | 702 ++++++++++++++++++
+ backend/src/common/errors/app-error.ts        |   7 +-
+ backend/src/config/app.config.ts              |   2 +
+ backend/src/config/env.config.ts              |   5 +
+ backend/src/dispatch/dispatch.service.ts      |  20 +
+ backend/src/ledger/accounts.ts                |   6 +
+ backend/src/rider-jobs/rider-jobs.module.ts   |   3 +-
+ backend/src/rider-jobs/rider-jobs.service.ts  |  87 ++-
+ backend/src/riders/riders.module.ts           |   3 +-
+ backend/src/riders/riders.service.ts          |  18 +-
+ backend/test/cash-commission.e2e.spec.ts      | 361 +++++++++
+ backend/test/dispatch.e2e.spec.ts             |  13 +-
+ backend/test/health.e2e.spec.ts               |   3 +-
+ backend/test/helpers/auth-test-helpers.ts     |   2 +-
+ backend/test/payments.e2e.spec.ts             |  72 +-
+ documentation/CASH-COMMISSION.md              | 174 +++++
+ e2e/cash-owed.spec.ts                         |  46 ++
+ frontend/src/App.tsx                          |   3 +
+ frontend/src/hooks/usePayments.ts             |  77 ++
+ frontend/src/hooks/useRider.ts                | 100 +++
+ frontend/src/pages/admin/FinancePage.tsx      | 164 +++-
+ frontend/src/pages/rider/ActiveJobPage.tsx    |  16 +-
+ frontend/src/pages/rider/CashOwedPage.tsx     | 254 +++++++
+ frontend/src/pages/rider/RiderHome.tsx        |  41 +-
+ frontend/src/pages/rider/nav.ts               |   1 +
+ 36 files changed, 2513 insertions(+), 29 deletions(-)
+ create mode 100644 backend/prisma/migrations/20261130120000_earning_status_cash/migration.sql
+ create mode 100644 backend/prisma/migrations/20261130120100_rider_cash_commission/migration.sql
+ create mode 100644 backend/prisma/migrations/20261130120200_adjustment_system_recorder/migration.sql
+ create mode 100644 backend/src/cash/admin-cash.controller.ts
+ create mode 100644 backend/src/cash/cash-commission.controller.ts
+ create mode 100644 backend/src/cash/cash-commission.module.ts
+ create mode 100644 backend/src/cash/cash-commission.scheduler.ts
+ create mode 100644 backend/src/cash/cash-commission.service.ts
+ create mode 100644 backend/test/cash-commission.e2e.spec.ts
+ create mode 100644 documentation/CASH-COMMISSION.md
+ create mode 100644 e2e/cash-owed.spec.ts
+ create mode 100644 frontend/src/pages/rider/CashOwedPage.tsx
+
+diff --git a/.env.example b/.env.example
+index ee8b9c5..20729ca 100644
+--- a/.env.example
++++ b/.env.example
+@@ -77,6 +77,10 @@ STORAGE_DRIVER=LOCAL          # LOCAL | S3 | CLOUDINARY
+ STORAGE_LOCAL_DIR=./storage
+ 
+ DEFAULT_COMMISSION_PCT=20
++# Days a rider may hold the company's cash commission on a cash-on-delivery job
++# before his account is paused automatically. Clearing the debt un-pauses him.
++# 0 disables the automatic pause (the debt is still recorded and shown).
++CASH_COMMISSION_GRACE_DAYS=7
+ DISPATCH_OFFER_TIMEOUT_SECONDS=20
+ DISPATCH_MAX_ACTIVE_PER_RIDER=2
+ TRACKING_PING_INTERVAL_SECONDS=15
+diff --git a/backend/prisma/migrations/20261130120000_earning_status_cash/migration.sql b/backend/prisma/migrations/20261130120000_earning_status_cash/migration.sql
+new file mode 100644
+index 0000000..096fa30
+--- /dev/null
++++ b/backend/prisma/migrations/20261130120000_earning_status_cash/migration.sql
+@@ -0,0 +1,10 @@
++-- Cash-on-delivery earnings are marked with their own status. A rider who was
++-- paid in cash at the door has already been "paid": the money is in his hand,
++-- not in our payout queue, so it must not be withdrawable.
++--
++-- This lives in its own migration because PostgreSQL will not let a newly added
++-- enum value be used in the same transaction that adds it.
++ALTER TYPE "EarningStatus" ADD VALUE IF NOT EXISTS 'PAID_IN_CASH';
++
++-- Settling a rider's cash debt is its own kind of money event.
++ALTER TYPE "JournalEventType" ADD VALUE IF NOT EXISTS 'CASH_SETTLEMENT';
+diff --git a/backend/prisma/migrations/20261130120100_rider_cash_commission/migration.sql b/backend/prisma/migrations/20261130120100_rider_cash_commission/migration.sql
+new file mode 100644
+index 0000000..4c8c545
+--- /dev/null
++++ b/backend/prisma/migrations/20261130120100_rider_cash_commission/migration.sql
+@@ -0,0 +1,36 @@
++-- Who owes us money, for which job, and when it is late.
++
++CREATE TYPE "CashCommissionStatus" AS ENUM ('OUTSTANDING', 'SETTLED');
++CREATE TYPE "CashSettlementMethod" AS ENUM ('EARNINGS_OFFSET', 'BANK_TRANSFER', 'CASH', 'ADJUSTMENT');
++
++-- Set by the sweep when a rider has been in debt past the grace period. While
++-- set, he cannot go online or take work, and clearing the debt clears it.
++ALTER TABLE "riders" ADD COLUMN "cashBlockedAt" TIMESTAMP(3);
++
++CREATE TABLE "rider_cash_commissions" (
++    "id" UUID NOT NULL,
++    "riderId" UUID NOT NULL,
++    "deliveryId" UUID NOT NULL,
++    "amountKobo" BIGINT NOT NULL,
++    "status" "CashCommissionStatus" NOT NULL DEFAULT 'OUTSTANDING',
++    "dueAt" TIMESTAMP(3) NOT NULL,
++    "settledAt" TIMESTAMP(3),
++    "method" "CashSettlementMethod",
++    "reference" TEXT,
++    "settledById" UUID,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "rider_cash_commissions_pkey" PRIMARY KEY ("id")
++);
++
++CREATE UNIQUE INDEX "rider_cash_commissions_deliveryId_key" ON "rider_cash_commissions"("deliveryId");
++CREATE INDEX "rider_cash_commissions_riderId_status_dueAt_idx" ON "rider_cash_commissions"("riderId", "status", "dueAt");
++CREATE INDEX "rider_cash_commissions_status_dueAt_idx" ON "rider_cash_commissions"("status", "dueAt");
++
++ALTER TABLE "rider_cash_commissions" ADD CONSTRAINT "rider_cash_commissions_riderId_fkey"
++    FOREIGN KEY ("riderId") REFERENCES "riders"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++ALTER TABLE "rider_cash_commissions" ADD CONSTRAINT "rider_cash_commissions_deliveryId_fkey"
++    FOREIGN KEY ("deliveryId") REFERENCES "deliveries"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
++ALTER TABLE "rider_cash_commissions" ADD CONSTRAINT "rider_cash_commissions_settledById_fkey"
++    FOREIGN KEY ("settledById") REFERENCES "staff"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+diff --git a/backend/prisma/migrations/20261130120200_adjustment_system_recorder/migration.sql b/backend/prisma/migrations/20261130120200_adjustment_system_recorder/migration.sql
+new file mode 100644
+index 0000000..87a8365
+--- /dev/null
++++ b/backend/prisma/migrations/20261130120200_adjustment_system_recorder/migration.sql
+@@ -0,0 +1,3 @@
++-- A rider settling his own cash-commission debt out of his earnings is a
++-- platform-recorded adjustment: there is no staff member to attribute it to.
++ALTER TABLE "rider_adjustments" ALTER COLUMN "recordedById" DROP NOT NULL;
+diff --git a/backend/prisma/schema.prisma b/backend/prisma/schema.prisma
+index 66eaaf6..505fe65 100644
+--- a/backend/prisma/schema.prisma
++++ b/backend/prisma/schema.prisma
+@@ -228,15 +228,38 @@ enum JournalEventType {
+   EXPENSE
+   OPENING
+   BALANCE_FIX
++  /// A rider's cash-commission debt settled (transfer, cash handover, offset).
++  CASH_SETTLEMENT
+ }
+ 
+ enum EarningStatus {
+   PENDING
+   AVAILABLE
+   PAID
++  /// Cash-on-delivery: the rider kept this money in his own hand at the door.
++  /// It is never withdrawable, because it was never ours to pay out.
++  PAID_IN_CASH
+   REVERTED
+ }
+ 
++/// A cash-on-delivery job leaves the rider holding money that belongs to the
++/// company: our commission. One row per delivery, and it is the debt.
++enum CashCommissionStatus {
++  OUTSTANDING
++  SETTLED
++}
++
++enum CashSettlementMethod {
++  /// Deducted from earnings the platform already owes the rider.
++  EARNINGS_OFFSET
++  /// Rider transferred the money to the company's account.
++  BANK_TRANSFER
++  /// Rider handed cash to staff.
++  CASH
++  /// Staff wrote it off or corrected it by hand.
++  ADJUSTMENT
++}
++
+ enum WithdrawalStatus {
+   REQUESTED
+   APPROVED
+@@ -394,6 +417,10 @@ model Rider {
+   lastOnlineAt            DateTime?
+   emergencyContactName    String?
+   emergencyContactPhone   String?
++  /// Set by the cash-commission sweep when a rider has owed us commission for
++  /// longer than the grace period. While it is set the rider cannot go online or
++  /// take work; it is cleared automatically the moment the debt is settled.
++  cashBlockedAt           DateTime?
+   maxConcurrentDeliveries Int? // null => system setting
+   createdAt               DateTime            @default(now())
+   updatedAt               DateTime            @updatedAt
+@@ -413,6 +440,7 @@ model Rider {
+   reviews     Review[]
+   tickets     SupportTicket[]
+   adjustments RiderAdjustment[]
++  cashCommissions RiderCashCommission[]
+ 
+   @@index([approvalStatus, availability, branchId])
+   @@index([serviceZoneId])
+@@ -444,6 +472,7 @@ model Staff {
+   recordedAdjustments RiderAdjustment[] @relation("AdjustmentRecorder")
+   createdPricingRules PricingRule[]     @relation("PricingRuleCreator")
+   acknowledgedAlerts  AdminAlert[]      @relation("AlertAcknowledger")
++  cashSettlements     RiderCashCommission[] @relation("CashCommissionSettler")
+ 
+   @@index([branchId])
+   @@map("staff")
+@@ -804,6 +833,7 @@ model Delivery {
+ 
+   otpHash      String?
+   otpExpiresAt DateTime?
++  cashCommission RiderCashCommission?
+   otpAttempts  Int       @default(0)
+ 
+   shareToken          String?   @unique
+@@ -1233,16 +1263,44 @@ model RiderEarning {
+   @@map("rider_earnings")
+ }
+ 
++model RiderCashCommission {
++  id         String               @id @default(uuid()) @db.Uuid
++  riderId    String               @db.Uuid
++  deliveryId String               @unique @db.Uuid
++  /// Exactly the commission on that delivery: charge minus the rider's net.
++  amountKobo BigInt
++  status     CashCommissionStatus @default(OUTSTANDING)
++  /// collectedAt + the grace period at the moment the debt was created, so
++  /// changing the setting later cannot move a deadline a rider is already racing.
++  dueAt      DateTime
++  settledAt  DateTime?
++  method     CashSettlementMethod?
++  reference  String?
++  settledById String?             @db.Uuid
++  createdAt  DateTime             @default(now())
++  updatedAt  DateTime             @updatedAt
++
++  rider     Rider    @relation(fields: [riderId], references: [id])
++  delivery  Delivery @relation(fields: [deliveryId], references: [id])
++  settledBy Staff?   @relation("CashCommissionSettler", fields: [settledById], references: [id])
++
++  @@index([riderId, status, dueAt])
++  @@index([status, dueAt])
++  @@map("rider_cash_commissions")
++}
++
+ model RiderAdjustment {
+   id           String   @id @default(uuid()) @db.Uuid
+   riderId      String   @db.Uuid
+   amountKobo   BigInt // positive bonus, negative penalty
+   reason       String
+-  recordedById String   @db.Uuid
++  /// Null when the platform recorded it on its own behalf: a rider clearing his
++  /// cash-commission debt out of his own earnings has no staff member to name.
++  recordedById String?  @db.Uuid
+   createdAt    DateTime @default(now())
+ 
+   rider    Rider @relation(fields: [riderId], references: [id])
+-  recorder Staff @relation("AdjustmentRecorder", fields: [recordedById], references: [id])
++  recorder Staff? @relation("AdjustmentRecorder", fields: [recordedById], references: [id])
+ 
+   @@index([riderId, createdAt(sort: Desc)])
+   @@map("rider_adjustments")
+diff --git a/backend/prisma/seed-data/ledger.ts b/backend/prisma/seed-data/ledger.ts
+index 2cb2c6d..d8b9c77 100644
+--- a/backend/prisma/seed-data/ledger.ts
++++ b/backend/prisma/seed-data/ledger.ts
+@@ -8,6 +8,7 @@ export const LEDGER_ACCOUNTS = [
+   { code: '1010_PAYSTACK_CLEARING',        name: 'Paystack clearing account',        type: 'ASSET',     normalBalance: 'DEBIT'  },
+   { code: '1020_FLUTTERWAVE_CLEARING',     name: 'Flutterwave clearing account',     type: 'ASSET',     normalBalance: 'DEBIT'  },
+   { code: '1030_BANK_MAIN',                name: 'Main bank account',                type: 'ASSET',     normalBalance: 'DEBIT'  },
++  { code: '1100_RIDER_CASH_RECEIVABLE',    name: 'Rider cash receivable (COD)',      type: 'ASSET',     normalBalance: 'DEBIT'  },
+   { code: '2000_CUSTOMER_WALLET_LIABILITY', name: 'Customer wallet liability',       type: 'LIABILITY', normalBalance: 'CREDIT' },
+   { code: '2100_RIDER_EARNINGS_PAYABLE',   name: 'Rider earnings payable',           type: 'LIABILITY', normalBalance: 'CREDIT' },
+   { code: '2200_WITHDRAWALS_PAYABLE',      name: 'Withdrawals in transit',           type: 'LIABILITY', normalBalance: 'CREDIT' },
+diff --git a/backend/src/app.module.ts b/backend/src/app.module.ts
+index 91b8927..6138658 100644
+--- a/backend/src/app.module.ts
++++ b/backend/src/app.module.ts
+@@ -13,6 +13,7 @@ import { LedgerModule } from './ledger/ledger.module';
+ import { WalletModule } from './wallet/wallet.module';
+ import { PaymentsModule } from './payments/payments.module';
+ import { WithdrawalsModule } from './withdrawals/withdrawals.module';
++import { CashCommissionModule } from './cash/cash-commission.module';
+ import { PricingModule } from './pricing/pricing.module';
+ import { DeliveriesModule } from './deliveries/deliveries.module';
+ import { MapsModule } from './maps/maps.module';
+@@ -60,6 +61,7 @@ import { PermissionsGuard } from './auth/guards/permissions.guard';
+     WalletModule,
+     PaymentsModule,
+     WithdrawalsModule,
++    CashCommissionModule,
+     MapsModule,
+     TrackingModule,
+     ReportsModule,
+diff --git a/backend/src/cash/admin-cash.controller.ts b/backend/src/cash/admin-cash.controller.ts
+new file mode 100644
+index 0000000..1f73e05
+--- /dev/null
++++ b/backend/src/cash/admin-cash.controller.ts
+@@ -0,0 +1,64 @@
++import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
++import { z } from 'zod';
++import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
++import { RequireType } from '../auth/decorators/require-type.decorator';
++import { CurrentUser } from '../auth/decorators/current-user.decorator';
++import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
++import { CashCommissionService } from './cash-commission.service';
++
++const listSchema = z.object({
++  status: z.enum(['OUTSTANDING', 'SETTLED', 'OVERDUE']).optional(),
++  page: z.coerce.number().int().min(1).default(1),
++  pageSize: z.coerce.number().int().min(1).max(100).default(50),
++});
++
++const settleSchema = z.object({
++  method: z.enum(['BANK_TRANSFER', 'CASH', 'ADJUSTMENT']),
++  reference: z.string().trim().max(80).optional(),
++  deliveryIds: z.array(z.string().uuid()).max(200).optional(),
++});
++
++/**
++ * CASH COMMISSION — the office side
++ *
++ * Reading needs `finance:read`. Marking a debt settled moves money and needs the
++ * same write permission as issuing a refund, so a support agent cannot quietly
++ * wipe a rider's debt. The rider can always clear his own debt without any of
++ * this — staff are here to reconcile, not to unblock.
++ */
++@Controller('admin/finance/cash-commissions')
++@RequireType('STAFF')
++export class AdminCashController {
++  constructor(private readonly cash: CashCommissionService) {}
++
++  /** Every outstanding debt, oldest and most overdue first. */
++  @Get()
++  @RequirePermissions('finance:read')
++  async list(@Query(new ZodValidationPipe(listSchema)) query: z.infer<typeof listSchema>) {
++    return this.cash.adminList(query.status, query.page, query.pageSize);
++  }
++
++  @Get('summary')
++  @RequirePermissions('finance:read')
++  totals() {
++    return this.cash.adminTotals();
++  }
++
++  /** Record that a rider handed cash to an agent, or write a debt off. */
++  @Post(':riderId/settle')
++  @RequirePermissions('finance:refund:write')
++  settle(
++    @Param('riderId', ParseUUIDPipe) riderId: string,
++    @CurrentUser('staffId') staffId: string | undefined,
++    @Body(new ZodValidationPipe(settleSchema)) input: z.infer<typeof settleSchema>,
++  ) {
++    return this.cash.settleByStaff(riderId, staffId ?? 'system', input);
++  }
++
++  /** Run the pause/release pass now instead of waiting for the next minute. */
++  @Post('run-sweep')
++  @RequirePermissions('finance:refund:write')
++  sweep() {
++    return this.cash.enforceGrace();
++  }
++}
+diff --git a/backend/src/cash/cash-commission.controller.ts b/backend/src/cash/cash-commission.controller.ts
+new file mode 100644
+index 0000000..e81005f
+--- /dev/null
++++ b/backend/src/cash/cash-commission.controller.ts
+@@ -0,0 +1,81 @@
++import { Body, Controller, Get, Post, Query } from '@nestjs/common';
++import { z } from 'zod';
++import { RequireType } from '../auth/decorators/require-type.decorator';
++import { CurrentUser } from '../auth/decorators/current-user.decorator';
++import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
++import { AppError } from '../common/errors/app-error';
++import { CashCommissionService } from './cash-commission.service';
++
++const settleSchema = z.object({
++  /*
++   * Which debts to clear. Omitted means "everything I owe", which is what the
++   * single button on the rider screen sends — asking a rider to tick boxes on a
++   * phone in traffic is how debts stay unpaid.
++   */
++  deliveryIds: z.array(z.string().uuid()).max(50).optional(),
++});
++
++const declareSchema = z.object({
++  method: z.enum(['BANK_TRANSFER', 'CASH']),
++  /** Transfer reference / session ID. Required for BANK_TRANSFER. */
++  reference: z.string().trim().min(3).max(80).optional(),
++  deliveryIds: z.array(z.string().uuid()).max(50).optional(),
++});
++
++/**
++ * RIDER CASH COMMISSION
++ *
++ * Everything a rider needs to see what he owes the company for cash-on-delivery
++ * jobs, and to clear it without phoning the office. He can never set the amount:
++ * the debts are written by the completion transaction, not by him.
++ */
++@Controller('rider/cash')
++@RequireType('RIDER')
++export class CashCommissionController {
++  constructor(private readonly cash: CashCommissionService) {}
++
++  /** What he owes, what it is for, when it is due, and whether he is paused. */
++  @Get()
++  summary(@CurrentUser('riderId') riderId: string | undefined) {
++    if (!riderId) throw AppError.forbidden('Rider profile missing');
++    return this.cash.summary(riderId);
++  }
++
++  /**
++   * "Clear it from my balance." Settles only what his available earnings can
++   * cover, oldest debt first, and tells him what is left if that is not all of it.
++   */
++  @Post('settle-from-earnings')
++  settleFromEarnings(
++    @CurrentUser('riderId') riderId: string | undefined,
++    @Body(new ZodValidationPipe(settleSchema)) input: z.infer<typeof settleSchema>,
++  ) {
++    if (!riderId) throw AppError.forbidden('Rider profile missing');
++    return this.cash.settleFromEarnings(riderId, input.deliveryIds);
++  }
++
++  /**
++   * "I have sent the money." Records the declaration with its reference so the
++   * office can reconcile it, and releases the account at once — the rider should
++   * not be at the mercy of when an accountant opens a bank statement.
++   */
++  @Post('declare-payment')
++  declarePayment(
++    @CurrentUser('riderId') riderId: string | undefined,
++    @Body(new ZodValidationPipe(declareSchema)) input: z.infer<typeof declareSchema>,
++  ) {
++    if (!riderId) throw AppError.forbidden('Rider profile missing');
++    return this.cash.declarePayment(riderId, input);
++  }
++
++  /** The statement, one row per cash job. */
++  @Get('statement')
++  statement(
++    @CurrentUser('riderId') riderId: string | undefined,
++    @Query('limit') limit?: string,
++  ) {
++    if (!riderId) throw AppError.forbidden('Rider profile missing');
++    const take = Math.min(Math.max(Number(limit) || 50, 1), 100);
++    return this.cash.listDebts(riderId, take);
++  }
++}
+diff --git a/backend/src/cash/cash-commission.module.ts b/backend/src/cash/cash-commission.module.ts
+new file mode 100644
+index 0000000..a5c989b
+--- /dev/null
++++ b/backend/src/cash/cash-commission.module.ts
+@@ -0,0 +1,20 @@
++import { Module } from '@nestjs/common';
++import { LedgerModule } from '../ledger/ledger.module';
++import { PushModule } from '../push/push.module';
++import { CashCommissionService } from './cash-commission.service';
++import { CashCommissionController } from './cash-commission.controller';
++import { AdminCashController } from './admin-cash.controller';
++import { CashCommissionScheduler } from './cash-commission.scheduler';
++
++/**
++ * Cash-on-delivery commission: what riders owe the company, and the automatic
++ * pause that backs it up. Exported so the delivery-completion transaction and the
++ * go-online check can both use it.
++ */
++@Module({
++  imports: [LedgerModule, PushModule],
++  controllers: [CashCommissionController, AdminCashController],
++  providers: [CashCommissionService, CashCommissionScheduler],
++  exports: [CashCommissionService],
++})
++export class CashCommissionModule {}
+diff --git a/backend/src/cash/cash-commission.scheduler.ts b/backend/src/cash/cash-commission.scheduler.ts
+new file mode 100644
+index 0000000..abf0d88
+--- /dev/null
++++ b/backend/src/cash/cash-commission.scheduler.ts
+@@ -0,0 +1,79 @@
++import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
++import { CashCommissionService } from './cash-commission.service';
++import { PushService } from '../push/push.service';
++
++/**
++ * THE CASH-COMMISSION SWEEP
++ *
++ * Runs the same way as `EarningsScheduler` — once at boot, then every minute, and
++ * lazily whenever a rider opens the money screens — so the pause always reflects
++ * the truth even if a timer misses a tick.
++ *
++ * The rider is notified when the pause fires, because an unexplained inability to
++ * go online is the worst possible way to learn you owe the company money.
++ *
++ * `CASH_COMMISSION_SCHEDULER=off` stops the automatic part (useful in tests and
++ * for a manual-only rollout). The rider can still see and clear his debt either
++ * way; only the pausing is switched off.
++ */
++@Injectable()
++export class CashCommissionScheduler implements OnApplicationBootstrap, OnModuleDestroy {
++  private readonly logger = new Logger(CashCommissionScheduler.name);
++  private timer?: NodeJS.Timeout;
++
++  constructor(
++    private readonly cash: CashCommissionService,
++    private readonly push: PushService,
++  ) {}
++
++  onApplicationBootstrap(): void {
++    if (process.env.CASH_COMMISSION_SCHEDULER === 'off') {
++      this.logger.warn('Cash-commission sweep disabled (CASH_COMMISSION_SCHEDULER=off)');
++      return;
++    }
++    void this.tick();
++    this.timer = setInterval(() => void this.tick(), 60_000);
++    this.timer.unref?.();
++  }
++
++  onModuleDestroy(): void {
++    if (this.timer) clearInterval(this.timer);
++  }
++
++  async tick(): Promise<{ paused: number; released: number }> {
++    try {
++      const result = await this.cash.enforceGrace();
++      if (result.paused > 0) {
++        this.logger.warn(`${result.paused} rider(s) paused for unpaid cash commission`);
++        void this.warnPausedRiders();
++      }
++      return result;
++    } catch (error) {
++      this.logger.warn(`Cash-commission sweep failed: ${(error as Error).message}`);
++      return { paused: 0, released: 0 };
++    }
++  }
++
++  /** Best effort: a missing push subscription must not stop the sweep. */
++  private async warnPausedRiders(): Promise<void> {
++    try {
++      // Only riders paused in this pass are worth messaging; asking the database
++      // for the whole list is cheap and keeps the scheduler stateless.
++      const paused = await this.cash.listBlockedRiderIds();
++      await Promise.all(
++        paused.map((riderId) =>
++          this.push
++            .sendToRider(riderId, {
++              title: 'Your account is paused',
++              body: 'You are holding company cash commission from a cash delivery. Open Cash owed to clear it and go back online.',
++              data: { url: '/rider/cash' },
++              tag: 'cash-commission',
++            })
++            .catch(() => undefined),
++        ),
++      );
++    } catch {
++      // Nothing to do: the screen and the go-online refusal both explain it.
++    }
++  }
++}
+diff --git a/backend/src/cash/cash-commission.service.ts b/backend/src/cash/cash-commission.service.ts
+new file mode 100644
+index 0000000..50fd06a
+--- /dev/null
++++ b/backend/src/cash/cash-commission.service.ts
+@@ -0,0 +1,702 @@
++import { Injectable, Logger } from '@nestjs/common';
++import type { CashSettlementMethod, Prisma } from '@prisma/client';
++import { randomUUID } from 'node:crypto';
++import { formatNaira } from '@dispatch/shared';
++import { PrismaService } from '../infra/prisma/prisma.service';
++import { LedgerService } from '../ledger/ledger.service';
++import { ACCOUNTS } from '../ledger/accounts';
++import { AppConfig } from '../config/app.config';
++import { AppError } from '../common/errors/app-error';
++
++type Client = PrismaService | Prisma.TransactionClient;
++
++export interface CashDebtView {
++  id: string;
++  deliveryId: string;
++  reference: string;
++  amountKobo: string;
++  amountFormatted: string;
++  status: 'OUTSTANDING' | 'SETTLED';
++  collectedAt: string;
++  dueAt: string;
++  daysLate: number;
++  isOverdue: boolean;
++  settledAt: string | null;
++  method: CashSettlementMethod | null;
++  paymentReference: string | null;
++}
++
++export interface CashSummary {
++  /** Everything the rider still owes the company, in kobo. */
++  outstandingKobo: string;
++  totalOutstandingKobo: string;
++  /** How many cash jobs the rider still owes commission on. */
++  outstandingCount: number;
++  settledKobo: string;
++  settledCount: number;
++  /** The deadline he is racing: the earliest unpaid due date. */
++  nextDueAt: string | null;
++  earliestDueAt: string | null;
++  overdueCount: number;
++  /** True once the automatic pause has fired. */
++  blocked: boolean;
++  blockedAt: string | null;
++  graceDays: number;
++  /** Free text the rider app shows instead of making him work out the rule. */
++  message: string;
++  /** What he can clear from earnings he already has, without sending money. */
++  offsettableKobo: string;
++  debts: CashDebtView[];
++  formatted: {
++    outstanding: string;
++    settled: string;
++    offsettable: string;
++  };
++}
++
++interface AccrueInput {
++  riderId: string;
++  deliveryId: string;
++  amountKobo: bigint;
++  collectedAt?: Date;
++}
++
++/**
++ * RIDER CASH COMMISSION — the money a rider is holding for us
++ * ─────────────────────────────────────────────────────────────────────────────
++ * On a cash-on-delivery job the rider keeps the notes he collected at the door
++ * and pays himself out of them. The company's cut therefore never reaches a bank
++ * account; it sits in the rider's pocket until he hands it over.
++ *
++ * Before this module that debt was invisible: completion posted the whole bill
++ * as if the cash were already banked, credited the rider's net earnings in full,
++ * and nothing anywhere recorded the fact that the rider still owed us the
++ * commission. Money owed by a rider can only be managed if it is a row.
++ *
++ * So: one `RiderCashCommission` per cash delivery, created on completion, due
++ * after a grace period, and settled by exactly one of four methods. It is a real
++ * receivable in the ledger (`1100_RIDER_CASH_RECEIVABLE`), not a note in a
++ * spreadsheet.
++ *
++ * THE RULE THE PLATFORM ENFORCES
++ *
++ *   * The rider's cash earnings are marked `PAID_IN_CASH` and are never
++ *     withdrawable — he already has that money. Withdrawing it again would be
++ *     paying the same kobo twice.
++ *   * The commission on a cash job is therefore a debt he must clear, and it is
++ *     shown to him as a number with a name.
++ *   * Leaving it unpaid past the grace period pauses him automatically (see
++ *     `CashCommissionScheduler`); clearing it un-pauses him automatically. No
++ *     staff member has to be awake for either.
++ */
++@Injectable()
++export class CashCommissionService {
++  private readonly logger = new Logger(CashCommissionService.name);
++
++  constructor(
++    private readonly prisma: PrismaService,
++    private readonly ledger: LedgerService,
++    private readonly config: AppConfig,
++  ) {}
++
++  private get graceDays(): number {
++    // 0 turns the automatic pause off, which is a legitimate opening-week choice.
++    return this.config.cashCommissionGraceDays;
++  }
++
++  /**
++   * Create the debt for one cash delivery. Called inside the completion
++   * transaction, so a job can never be DELIVERED without its debt existing.
++   *
++   * Idempotent on `deliveryId` (unique) — a retried completion returns the row
++   * that already exists instead of doubling what the rider owes.
++   */
++  async accrueForDelivery(client: Client, input: AccrueInput) {
++    if (input.amountKobo <= 0n) return null;
++    const collectedAt = input.collectedAt ?? new Date();
++    const dueAt = new Date(collectedAt.getTime() + this.graceDays * 24 * 60 * 60 * 1000);
++
++    const existing = await client.riderCashCommission.findUnique({
++      where: { deliveryId: input.deliveryId },
++    });
++    if (existing) return existing;
++
++    return client.riderCashCommission.create({
++      data: {
++        riderId: input.riderId,
++        deliveryId: input.deliveryId,
++        amountKobo: input.amountKobo,
++        dueAt,
++      },
++    });
++  }
++
++  // ── Reading ───────────────────────────────────────────────────────────────
++
++  /** Every debt, newest first — the full statement a rider can point at. */
++  async listDebts(riderId: string, limit = 50): Promise<CashDebtView[]> {
++    const rows = await this.prisma.riderCashCommission.findMany({
++      where: { riderId },
++      orderBy: [{ status: 'asc' }, { dueAt: 'asc' }],
++      take: limit,
++      include: { delivery: { select: { reference: true, deliveredAt: true, createdAt: true } } },
++    });
++    const now = Date.now();
++    return rows.map((row) => {
++      const collectedAt = row.delivery.deliveredAt ?? row.delivery.createdAt;
++      const overdueMs = row.status === 'OUTSTANDING' ? now - row.dueAt.getTime() : 0;
++      return {
++        id: row.id,
++        deliveryId: row.deliveryId,
++        reference: row.delivery.reference,
++        amountKobo: row.amountKobo.toString(),
++        amountFormatted: formatNaira(row.amountKobo),
++        status: row.status,
++        collectedAt: collectedAt.toISOString(),
++        dueAt: row.dueAt.toISOString(),
++        daysLate: overdueMs > 0 ? Math.floor(overdueMs / 86_400_000) : 0,
++        isOverdue: row.status === 'OUTSTANDING' && overdueMs > 0,
++        settledAt: row.settledAt?.toISOString() ?? null,
++        method: row.method,
++        paymentReference: row.reference,
++      };
++    });
++  }
++
++  /**
++   * The rider's balance with us. Deliberately blunt: a number he owes, a date it
++   * is due, and whether his account is currently paused because of it.
++   */
++  async summary(riderId: string): Promise<CashSummary> {
++    const [debts, rider, offsettableKobo] = await Promise.all([
++      this.listDebts(riderId),
++      this.prisma.rider.findUnique({
++        where: { id: riderId },
++        select: { cashBlockedAt: true },
++      }),
++      this.offsettable(riderId),
++    ]);
++
++    const outstanding = debts.filter((debt) => debt.status === 'OUTSTANDING');
++    const settled = debts.filter((debt) => debt.status === 'SETTLED');
++    const sum = (rows: CashDebtView[]) => rows.reduce((total, row) => total + BigInt(row.amountKobo), 0n);
++
++    const outstandingKobo = sum(outstanding);
++    const settledKobo = sum(settled);
++    const nextDueAt = outstanding[0]?.dueAt ?? null;
++    const overdue = outstanding.filter((debt) => debt.isOverdue);
++    const blocked = Boolean(rider?.cashBlockedAt);
++
++    return {
++      outstandingKobo: outstandingKobo.toString(),
++      totalOutstandingKobo: outstandingKobo.toString(),
++      outstandingCount: outstanding.length,
++      settledKobo: settledKobo.toString(),
++      settledCount: settled.length,
++      nextDueAt,
++      earliestDueAt: nextDueAt,
++      overdueCount: overdue.length,
++      blocked,
++      blockedAt: rider?.cashBlockedAt?.toISOString() ?? null,
++      graceDays: this.graceDays,
++      message: this.messageFor({
++        blocked,
++        outstandingKobo,
++        nextDueAt,
++        overdueDays: overdue[0]?.daysLate ?? 0,
++      }),
++      offsettableKobo: offsettableKobo.toString(),
++      debts,
++      formatted: {
++        outstanding: formatNaira(outstandingKobo),
++        settled: formatNaira(settledKobo),
++        offsettable: formatNaira(offsettableKobo),
++      },
++    };
++  }
++
++  private messageFor(input: {
++    blocked: boolean;
++    outstandingKobo: bigint;
++    nextDueAt: string | null;
++    overdueDays: number;
++  }): string {
++    if (input.outstandingKobo === 0n) return 'You owe the company nothing on cash deliveries.';
++    const amount = formatNaira(input.outstandingKobo);
++    if (input.blocked) {
++      return `Paused: you have been holding ${amount} of the company's commission for more than ${this.graceDays} day${this.graceDays === 1 ? '' : 's'}. Pay it and your account comes back immediately.`;
++    }
++    if (input.nextDueAt) {
++      const due = new Date(input.nextDueAt);
++      const daysLeft = Math.ceil((due.getTime() - Date.now()) / 86_400_000);
++      if (daysLeft <= 0) return `You owe ${amount} and it is due now.`;
++      return `You owe ${amount} in cash commission. Pay by ${due.toLocaleDateString('en-NG', { day: 'numeric', month: 'short' })} to keep taking jobs.`;
++    }
++    return `You owe ${amount} in cash commission.`;
++  }
++
++  /**
++   * What the rider could settle right now out of earnings we already hold. Same
++   * formula as the withdrawals screen, so he can never be promised money he
++   * cannot actually spend.
++   */
++  async offsettable(riderId: string): Promise<bigint> {
++    const [byStatus, adjustmentTotals, withdrawalTotals] = await Promise.all([
++      this.prisma.riderEarning.groupBy({
++        by: ['status'],
++        where: { riderId },
++        _sum: { netKobo: true },
++      }),
++      this.prisma.riderAdjustment.aggregate({
++        where: { riderId },
++        _sum: { amountKobo: true },
++      }),
++      this.prisma.withdrawal.groupBy({
++        by: ['status'],
++        where: { riderId },
++        _sum: { amountKobo: true },
++      }),
++    ]);
++
++    const availableKobo =
++      byStatus.find((row) => row.status === 'AVAILABLE')?._sum.netKobo ?? 0n;
++    const adjustmentsKobo = adjustmentTotals._sum?.amountKobo ?? 0n;
++    const inFlight = new Set(['REQUESTED', 'APPROVED', 'PROCESSING']);
++    const committedKobo = withdrawalTotals
++      .filter((row) => inFlight.has(row.status))
++      .reduce((total, row) => total + (row._sum.amountKobo ?? 0n), 0n);
++
++    const free = availableKobo + adjustmentsKobo - committedKobo;
++    return free > 0n ? free : 0n;
++  }
++
++  // ── Settling ──────────────────────────────────────────────────────────────
++
++  /**
++   * Pay off debts from money the platform already owes the rider.
++   *
++   * This is the only settlement that needs no human at all: the company is
++   * holding his earnings, he is holding our cash, and the two cancel. It writes a
++   * negative `RiderAdjustment` so the withdrawal screen immediately shows less —
++   * otherwise he could "settle" and then withdraw the same kobo.
++   *
++   * Debts are paid oldest first and never partially: a debt is either gone or it
++   * is still there, so "how many jobs do I owe on" stays a true statement.
++   */
++  async settleFromEarnings(riderId: string, deliveryIds?: string[]) {
++    return this.settle(riderId, {
++      method: 'EARNINGS_OFFSET',
++      deliveryIds,
++      fromEarnings: true,
++    });
++  }
++
++  /**
++   * The rider says he has sent the money (transfer) or handed it over (cash).
++   *
++   * IMPORTANT — this is a declaration, not a bank reconciliation. The ledger
++   * therefore credits `1000_CASH_CLEARING` (money we have been told about but not
++   * yet matched to a statement), never the bank account, exactly as the existing
++   * admin "record offline payment" flow does. Staff reconcile the clearing
++   * account when the transfer lands. Deliberate trade-off: the rider is not
++   * stranded waiting for an accountant, and the books never claim cash we have
++   * not verified.
++   */
++  async declarePayment(
++    riderId: string,
++    input: { method: 'BANK_TRANSFER' | 'CASH'; reference?: string; deliveryIds?: string[] },
++  ) {
++    if (input.method === 'BANK_TRANSFER' && !input.reference) {
++      throw AppError.validation([
++        { field: 'reference', message: 'Enter the transfer reference or the bank session ID' },
++      ]);
++    }
++    return this.settle(riderId, {
++      method: input.method,
++      deliveryIds: input.deliveryIds,
++      reference: input.reference,
++    });
++  }
++
++  /** Staff settles on the rider's behalf — cash handed to an agent, or a write-off. */
++  async settleByStaff(
++    riderId: string,
++    staffId: string,
++    input: { method: CashSettlementMethod; reference?: string; deliveryIds?: string[] },
++  ) {
++    return this.settle(riderId, {
++      method: input.method,
++      deliveryIds: input.deliveryIds,
++      reference: input.reference,
++      staffId,
++    });
++  }
++
++  private async settle(
++    riderId: string,
++    options: {
++      method: CashSettlementMethod;
++      deliveryIds?: string[];
++      reference?: string;
++      staffId?: string;
++      fromEarnings?: boolean;
++    },
++  ) {
++    const result = await this.prisma.$transaction(async (tx) => {
++      const outstanding = await tx.riderCashCommission.findMany({
++        where: {
++          riderId,
++          status: 'OUTSTANDING',
++          ...(options.deliveryIds && options.deliveryIds.length > 0
++            ? { id: { in: options.deliveryIds } }
++            : {}),
++        },
++        orderBy: { dueAt: 'asc' },
++        include: { delivery: { select: { reference: true } } },
++      });
++
++      if (outstanding.length === 0) {
++        throw AppError.conflict('You have no outstanding cash commission to clear.', 'NOTHING_OWED');
++      }
++
++      // How much of this can come out of money we already hold for him?
++      let covered: typeof outstanding = outstanding;
++      let coveredKobo = outstanding.reduce((total, row) => total + row.amountKobo, 0n);
++      if (options.fromEarnings) {
++        const free = await this.offsettableTx(tx, riderId);
++        covered = [];
++        let remaining = free;
++        for (const row of outstanding) {
++          if (row.amountKobo > remaining) break; // oldest-first, no partial debts
++          covered.push(row);
++          remaining -= row.amountKobo;
++        }
++        coveredKobo = covered.reduce((total, row) => total + row.amountKobo, 0n);
++        if (covered.length === 0) {
++          throw AppError.conflict(
++            `Your available balance (${formatNaira(free)}) is not enough to clear this from earnings. Pay by transfer instead.`,
++            'INSUFFICIENT_BALANCE',
++          );
++        }
++      }
++
++      const now = new Date();
++      const settledIds = covered.map((row) => row.id);
++      const claim = await tx.riderCashCommission.updateMany({
++        where: { id: { in: settledIds }, status: 'OUTSTANDING' },
++        data: {
++          status: 'SETTLED',
++          settledAt: now,
++          method: options.method,
++          reference: options.reference ?? null,
++          settledById: options.staffId ?? null,
++        },
++      });
++      if (claim.count !== settledIds.length) {
++        // Two taps on the same button: the loser gets a clear message, not a
++        // second settlement.
++        throw AppError.conflict('This commission has already been cleared.', 'DUPLICATE_REQUEST');
++      }
++
++      const label = covered.map((row) => row.delivery.reference).join(', ');
++
++      if (options.fromEarnings) {
++        // The company keeps his earnings instead of paying them out.
++        await tx.riderAdjustment.create({
++          data: {
++            riderId,
++            amountKobo: -coveredKobo,
++            reason: `Cash commission recovered from earnings (${label})`,
++            recordedById: options.staffId ?? null,
++          },
++        });
++      }
++
++      const creditSide =
++        options.method === 'EARNINGS_OFFSET'
++          ? { code: ACCOUNTS.RIDER_EARNINGS_PAYABLE, debitKobo: coveredKobo, memo: `Earnings applied to cash commission (${label})` }
++          : options.method === 'BANK_TRANSFER'
++            ? { code: ACCOUNTS.CASH_CLEARING, debitKobo: coveredKobo, memo: `Cash commission reported transferred (${label})` }
++            : options.method === 'CASH'
++              ? { code: ACCOUNTS.CASH_CLEARING, debitKobo: coveredKobo, memo: `Cash commission handed over (${label})` }
++              : { code: ACCOUNTS.OTHER_INCOME, debitKobo: coveredKobo, memo: `Cash commission written off (${label})` };
++
++      await this.ledger.post(
++        {
++          eventType: 'CASH_SETTLEMENT',
++          description: `Cash commission settled by ${options.method.toLowerCase()} — ${label}`,
++          idempotencyKey: `cash-settle:${settledIds.sort().join(':')}`,
++          lines: [
++            creditSide,
++            {
++              code: ACCOUNTS.RIDER_CASH_RECEIVABLE,
++              creditKobo: coveredKobo,
++              memo: 'Commission no longer in the rider’s hand',
++            },
++          ],
++          createdById: options.staffId,
++        },
++        tx,
++      );
++
++      // ── The automatic un-pause ───────────────────────────────────────────
++      // If that was the last debt, the rider is free again. No staff action.
++      const remaining = await tx.riderCashCommission.count({
++        where: { riderId, status: 'OUTSTANDING' },
++      });
++      let unblocked = false;
++      if (remaining === 0) {
++        const cleared = await tx.rider.updateMany({
++          where: { id: riderId, cashBlockedAt: { not: null } },
++          data: { cashBlockedAt: null },
++        });
++        unblocked = cleared.count > 0;
++      }
++
++      return {
++        settledIds,
++        settledKobo: coveredKobo,
++        settledCount: covered.length,
++        stillOwingKobo: outstanding.reduce((t, r) => t + r.amountKobo, 0n) - coveredKobo,
++        blocked: remaining > 0,
++        unblocked,
++      };
++    });
++
++    if (result.unblocked) {
++      this.logger.log(`Rider ${riderId} cleared cash commission and is un-paused automatically`);
++    }
++    return {
++      ...result,
++      settledKobo: result.settledKobo.toString(),
++      stillOwingKobo: result.stillOwingKobo.toString(),
++      formatted: {
++        settled: formatNaira(result.settledKobo),
++        stillOwing: formatNaira(result.stillOwingKobo),
++      },
++    };
++  }
++
++  /** Same number as `offsettable`, read inside a transaction. */
++  private async offsettableTx(tx: Prisma.TransactionClient, riderId: string): Promise<bigint> {
++    const [byStatus, adjustmentTotals, withdrawalTotals] = await Promise.all([
++      tx.riderEarning.groupBy({
++        by: ['status'],
++        where: { riderId },
++        _sum: { netKobo: true },
++      }),
++      tx.riderAdjustment.aggregate({ where: { riderId }, _sum: { amountKobo: true } }),
++      tx.withdrawal.groupBy({ by: ['status'], where: { riderId }, _sum: { amountKobo: true } }),
++    ]);
++    const availableKobo = byStatus.find((row) => row.status === 'AVAILABLE')?._sum.netKobo ?? 0n;
++    const adjustmentsKobo = adjustmentTotals._sum?.amountKobo ?? 0n;
++    const inFlight = new Set(['REQUESTED', 'APPROVED', 'PROCESSING']);
++    const committedKobo = withdrawalTotals
++      .filter((row) => inFlight.has(row.status))
++      .reduce((total, row) => total + (row._sum.amountKobo ?? 0n), 0n);
++    const free = availableKobo + adjustmentsKobo - committedKobo;
++    return free > 0n ? free : 0n;
++  }
++
++  // ── The 7-day rule ────────────────────────────────────────────────────────
++
++  /**
++   * Pause everyone whose commission has been outstanding past its due date, and
++   * release anyone who no longer owes anything. Idempotent: safe to run every
++   * minute, on every instance.
++   *
++   * A rider mid-delivery is not yanked off the job — a customer's parcel in
++   * transit matters more than the bookkeeping. He is blocked from *new* work and
++   * paused the moment he tries to go back online.
++   */
++  async enforceGrace(now: Date = new Date()): Promise<{ paused: number; released: number }> {
++    if (this.graceDays <= 0) return { paused: 0, released: 0 };
++
++    const overdue = await this.prisma.riderCashCommission.findMany({
++      where: { status: 'OUTSTANDING', dueAt: { lte: now } },
++      select: { riderId: true },
++      distinct: ['riderId'],
++    });
++    const overdueRiderIds = overdue.map((row) => row.riderId);
++
++    let paused = 0;
++    for (const riderId of overdueRiderIds) {
++      const rider = await this.prisma.rider.findUnique({
++        where: { id: riderId },
++        select: { id: true, cashBlockedAt: true, availability: true, userId: true },
++      });
++      if (!rider || rider.cashBlockedAt) continue;
++
++      await this.prisma.$transaction(async (tx) => {
++        await tx.rider.update({
++          where: { id: riderId },
++          data: {
++            cashBlockedAt: now,
++            // Only ONLINE riders are flipped offline; a rider already on a job
++            // keeps it and simply gets no new offers.
++            ...(rider.availability === 'ONLINE' ? { availability: 'OFFLINE' as const } : {}),
++          },
++        });
++        await tx.auditLog.create({
++          data: {
++            actorRole: 'SYSTEM',
++            action: 'rider.cash_commission.paused',
++            entityType: 'Rider',
++            entityId: riderId,
++            after: { reason: 'CASH_COMMISSION_OVERDUE', at: now.toISOString(), userId: rider.userId },
++          },
++        });
++      });
++      paused += 1;
++      this.logger.warn(`Rider ${riderId} paused automatically: cash commission overdue`);
++    }
++
++    // Release: whoever owes nothing but is still carrying the flag.
++    const blocked = await this.prisma.rider.findMany({
++      where: { cashBlockedAt: { not: null } },
++      select: { id: true, cashBlockedAt: true, cashCommissions: { where: { status: 'OUTSTANDING' }, select: { id: true } } },
++    });
++    let released = 0;
++    for (const rider of blocked) {
++      if (rider.cashCommissions.length > 0) continue;
++      await this.prisma.rider.update({ where: { id: rider.id }, data: { cashBlockedAt: null } });
++      released += 1;
++      this.logger.log(`Rider ${rider.id} released: no cash commission outstanding`);
++    }
++
++    return { paused, released };
++  }
++
++  // ── The office view ───────────────────────────────────────────────────────
++
++  /**
++   * Every debt in the system, grouped by rider, with the two numbers finance
++   * actually needs: how much is out there and how much is late.
++   */
++  async adminList(status: 'OUTSTANDING' | 'SETTLED' | 'OVERDUE' | undefined, page: number, pageSize: number) {
++    const now = new Date();
++    const where: Prisma.RiderCashCommissionWhereInput =
++      status === 'OVERDUE'
++        ? { status: 'OUTSTANDING', dueAt: { lte: now } }
++        : status
++          ? { status }
++          : {};
++
++    const [rows, total] = await Promise.all([
++      this.prisma.riderCashCommission.findMany({
++        where,
++        orderBy: [{ dueAt: 'asc' }],
++        skip: (page - 1) * pageSize,
++        take: pageSize,
++        include: {
++          delivery: { select: { reference: true, deliveredAt: true } },
++          rider: {
++            select: {
++              id: true,
++              riderCode: true,
++              cashBlockedAt: true,
++              user: { select: { firstName: true, lastName: true, phone: true } },
++            },
++          },
++        },
++      }),
++      this.prisma.riderCashCommission.count({ where }),
++    ]);
++
++    return {
++      items: rows.map((row) => ({
++        id: row.id,
++        riderId: row.riderId,
++        riderCode: row.rider.riderCode,
++        riderName: `${row.rider.user.firstName} ${row.rider.user.lastName}`.trim(),
++        riderPhone: row.rider.user.phone,
++        paused: Boolean(row.rider.cashBlockedAt),
++        deliveryId: row.deliveryId,
++        reference: row.delivery.reference,
++        amountKobo: row.amountKobo.toString(),
++        amountFormatted: formatNaira(row.amountKobo),
++        status: row.status,
++        dueAt: row.dueAt.toISOString(),
++        isOverdue: row.status === 'OUTSTANDING' && row.dueAt <= now,
++        settledAt: row.settledAt?.toISOString() ?? null,
++        method: row.method,
++        paymentReference: row.reference,
++      })),
++      page,
++      pageSize,
++      total,
++      totalPages: Math.max(1, Math.ceil(total / pageSize)),
++    };
++  }
++
++  /** Headline totals for the finance dashboard. */
++  async adminTotals() {
++    const now = new Date();
++    const [outstanding, overdue, settled, pausedRiders] = await Promise.all([
++      this.prisma.riderCashCommission.aggregate({
++        where: { status: 'OUTSTANDING' },
++        _sum: { amountKobo: true },
++        _count: { _all: true },
++      }),
++      this.prisma.riderCashCommission.aggregate({
++        where: { status: 'OUTSTANDING', dueAt: { lte: now } },
++        _sum: { amountKobo: true },
++        _count: { _all: true },
++      }),
++      this.prisma.riderCashCommission.aggregate({
++        where: { status: 'SETTLED' },
++        _sum: { amountKobo: true },
++        _count: { _all: true },
++      }),
++      this.prisma.rider.count({ where: { cashBlockedAt: { not: null } } }),
++    ]);
++
++    const outstandingKobo = outstanding._sum.amountKobo ?? 0n;
++    const overdueKobo = overdue._sum.amountKobo ?? 0n;
++    const settledKobo = settled._sum.amountKobo ?? 0n;
++    return {
++      outstandingKobo: outstandingKobo.toString(),
++      outstandingCount: outstanding._count._all,
++      overdueKobo: overdueKobo.toString(),
++      overdueCount: overdue._count._all,
++      settledKobo: settledKobo.toString(),
++      settledCount: settled._count._all,
++      pausedRiders,
++      graceDays: this.graceDays,
++      formatted: {
++        outstanding: formatNaira(outstandingKobo),
++        overdue: formatNaira(overdueKobo),
++        settled: formatNaira(settledKobo),
++      },
++    };
++  }
++
++  /** Rider ids currently paused, for the sweep's notification pass. */
++  async listBlockedRiderIds(): Promise<string[]> {
++    const rows = await this.prisma.rider.findMany({
++      where: { cashBlockedAt: { not: null } },
++      select: { id: true },
++    });
++    return rows.map((row) => row.id);
++  }
++
++  /**
++   * Refusal text for anything that would put a blocked rider back to work.
++   * Returns null when the rider is fine.
++   */
++  async workBlockReason(riderId: string): Promise<string | null> {
++    const rider = await this.prisma.rider.findUnique({
++      where: { id: riderId },
++      select: {
++        cashBlockedAt: true,
++        cashCommissions: {
++          where: { status: 'OUTSTANDING' },
++          select: { amountKobo: true },
++        },
++      },
++    });
++    if (!rider?.cashBlockedAt) return null;
++    const owed = rider.cashCommissions.reduce((total, row) => total + row.amountKobo, 0n);
++    return `Your account is paused because you are holding ${formatNaira(owed)} of the company's cash commission. Clear it and you can go online immediately.`;
++  }
++}
+diff --git a/backend/src/common/errors/app-error.ts b/backend/src/common/errors/app-error.ts
+index c943000..0be405a 100644
+--- a/backend/src/common/errors/app-error.ts
++++ b/backend/src/common/errors/app-error.ts
+@@ -21,6 +21,9 @@ export type ErrorCode =
+   | 'RIDER_BUSY'
+   | 'RIDER_NOT_APPROVED'
+   | 'RIDER_INACTIVE'
++  /** A rider is holding company cash commission past its due date. */
++  | 'CASH_COMMISSION_PAUSED'
++  | 'NOTHING_OWED'
+   | 'EMAIL_ALREADY_EXISTS'
+   | 'SELF_ACTION_FORBIDDEN'
+   | 'LAST_SUPER_ADMIN'
+@@ -74,8 +77,8 @@ export class AppError extends HttpException {
+   static unauthorized(message = 'Authentication required') {
+     return new AppError('UNAUTHORIZED', message, HttpStatus.UNAUTHORIZED);
+   }
+-  static forbidden(message = 'You do not have permission to perform this action') {
+-    return new AppError('FORBIDDEN', message, HttpStatus.FORBIDDEN);
++  static forbidden(message = 'You do not have permission to perform this action', code: ErrorCode = 'FORBIDDEN') {
++    return new AppError(code, message, HttpStatus.FORBIDDEN);
+   }
+   static conflict(message: string, code: ErrorCode = 'CONFLICT') {
+     return new AppError(code, message, HttpStatus.CONFLICT);
+diff --git a/backend/src/config/app.config.ts b/backend/src/config/app.config.ts
+index 4f4932e..8a38a1e 100644
+--- a/backend/src/config/app.config.ts
++++ b/backend/src/config/app.config.ts
+@@ -147,6 +147,8 @@ export class AppConfig {
+     return this.emailMode === 'RESEND' ? (this.resendApiKey ? 'RESEND' : 'RESEND_NO_KEY') : 'CONSOLE';
+   }
+   get commissionPercent() { return this.config.get('DEFAULT_COMMISSION_PCT', { infer: true }); }
++  /** Days before an unpaid cash commission pauses the rider (0 = never). */
++  get cashCommissionGraceDays(): number { return this.config.get('CASH_COMMISSION_GRACE_DAYS', { infer: true }); }
+   get offerTimeoutSeconds() { return this.config.get('DISPATCH_OFFER_TIMEOUT_SECONDS', { infer: true }); }
+   get maxActivePerRider() { return this.config.get('DISPATCH_MAX_ACTIVE_PER_RIDER', { infer: true }); }
+   get offerBatchSize() { return this.config.get('DISPATCH_OFFER_BATCH_SIZE', { infer: true }); }
+diff --git a/backend/src/config/env.config.ts b/backend/src/config/env.config.ts
+index c7b0893..6cfd126 100644
+--- a/backend/src/config/env.config.ts
++++ b/backend/src/config/env.config.ts
+@@ -118,6 +118,11 @@ export const envSchema = z.object({
+     .transform((value) => value === 'true'),
+ 
+   DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(20),
++  /**
++   * Days a rider may hold the company's cash commission before his account is
++   * paused automatically. 0 disables the automatic pause entirely.
++   */
++  CASH_COMMISSION_GRACE_DAYS: z.coerce.number().int().min(0).max(365).default(7),
+   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(45),
+   DISPATCH_MAX_ACTIVE_PER_RIDER: z.coerce.number().int().positive().default(2),
+   /** How many riders receive the same offer at once. First to accept wins. */
+diff --git a/backend/src/dispatch/dispatch.service.ts b/backend/src/dispatch/dispatch.service.ts
+index c2370e3..e99ab1d 100644
+--- a/backend/src/dispatch/dispatch.service.ts
++++ b/backend/src/dispatch/dispatch.service.ts
+@@ -341,6 +341,10 @@ export class DispatchService {
+         branchId: delivery.branchId,
+         approvalStatus: 'APPROVED',
+         availability: 'ONLINE',
++        // A rider holding unpaid company commission is not offered work, even if
++        // something left him marked ONLINE. The money rule beats the availability
++        // flag, because the flag is only a cache of what he tapped last.
++        cashBlockedAt: null,
+         user: { status: 'ACTIVE' },
+         ...(excludeRiderIds.length > 0 ? { id: { notIn: excludeRiderIds } } : {}),
+       },
+@@ -672,6 +676,22 @@ export class DispatchService {
+     });
+     if (!assignment || assignment.riderId !== riderId) throw AppError.notFound('Offer');
+ 
++    /*
++     * Belts and braces: a paused rider should never have received an offer, but an
++     * offer that was already on his phone when the pause fired would otherwise let
++     * him take one more job. The debt rule wins.
++     */
++    const rider = await this.prisma.rider.findUnique({
++      where: { id: riderId },
++      select: { cashBlockedAt: true },
++    });
++    if (rider?.cashBlockedAt) {
++      throw AppError.forbidden(
++        'Your account is paused while you are holding unpaid company cash commission. Clear it in Cash owed, then try again.',
++        'CASH_COMMISSION_PAUSED',
++      );
++    }
++
+     const agreedKobo = assignment.delivery.askKobo ?? assignment.delivery.chargeKobo;
+     return this.conclude({
+       assignmentId,
+diff --git a/backend/src/ledger/accounts.ts b/backend/src/ledger/accounts.ts
+index 037031e..bfee374 100644
+--- a/backend/src/ledger/accounts.ts
++++ b/backend/src/ledger/accounts.ts
+@@ -12,6 +12,12 @@ export const ACCOUNTS = {
+   PAYSTACK_CLEARING: '1010_PAYSTACK_CLEARING',
+   FLUTTERWAVE_CLEARING: '1020_FLUTTERWAVE_CLEARING',
+   BANK_MAIN: '1030_BANK_MAIN',
++  /**
++   * Commission a rider is holding in his own hand because he collected a
++   * cash-on-delivery bill. An asset: the company is owed this money. It clears
++   * when he transfers it, hands it over, or it is netted off his earnings.
++   */
++  RIDER_CASH_RECEIVABLE: '1100_RIDER_CASH_RECEIVABLE',
+   CUSTOMER_WALLET_LIABILITY: '2000_CUSTOMER_WALLET_LIABILITY',
+   RIDER_EARNINGS_PAYABLE: '2100_RIDER_EARNINGS_PAYABLE',
+   WITHDRAWALS_PAYABLE: '2200_WITHDRAWALS_PAYABLE',
+diff --git a/backend/src/rider-jobs/rider-jobs.module.ts b/backend/src/rider-jobs/rider-jobs.module.ts
+index f20d4cd..981befa 100644
+--- a/backend/src/rider-jobs/rider-jobs.module.ts
++++ b/backend/src/rider-jobs/rider-jobs.module.ts
+@@ -3,11 +3,12 @@ import { RiderJobsController } from './rider-jobs.controller';
+ import { RiderJobsService } from './rider-jobs.service';
+ import { StorageModule } from '../storage/storage.module';
+ import { DispatchModule } from '../dispatch/dispatch.module';
++import { CashCommissionModule } from '../cash/cash-commission.module';
+ 
+ @Module({
+   // Storage turns the rider's proof-of-delivery photo into a private key; dispatch
+   // is what re-offers waiting work the moment a rider finishes (or fails) a job.
+-  imports: [StorageModule, DispatchModule],
++  imports: [StorageModule, DispatchModule, CashCommissionModule],
+   controllers: [RiderJobsController],
+   providers: [RiderJobsService],
+ })
+diff --git a/backend/src/rider-jobs/rider-jobs.service.ts b/backend/src/rider-jobs/rider-jobs.service.ts
+index df038d5..a006e8e 100644
+--- a/backend/src/rider-jobs/rider-jobs.service.ts
++++ b/backend/src/rider-jobs/rider-jobs.service.ts
+@@ -17,6 +17,7 @@ import { DispatchService } from '../dispatch/dispatch.service';
+ import { LedgerService, type LedgerLineInput } from '../ledger/ledger.service';
+ import { ACCOUNTS } from '../ledger/accounts';
+ import { splitRevenue } from '../payments/payments.service';
++import { CashCommissionService } from '../cash/cash-commission.service';
+ 
+ const hashOtp = (value: string) => createHash('sha256').update(value).digest('hex');
+ 
+@@ -50,6 +51,7 @@ export class RiderJobsService {
+     private readonly realtime: RealtimeGateway,
+     private readonly dispatch: DispatchService,
+     private readonly ledger: LedgerService,
++    private readonly cashCommission: CashCommissionService,
+   ) {}
+ 
+   /** The job the rider is currently working, if any. */
+@@ -307,6 +309,11 @@ export class RiderJobsService {
+       });
+ 
+       // Earnings are created ONCE per delivery (deliveryId is unique).
++      //
++      // On a cash job the rider is holding this money right now, so the earning is
++      // PAID_IN_CASH, not PENDING: it must never enter the withdrawal queue. Paying
++      // it out a second time is precisely the leak this module exists to stop.
++      const isCashJob = delivery.paymentStatus !== 'PAID';
+       const earning = await tx.riderEarning.create({
+         data: {
+           riderId,
+@@ -314,15 +321,30 @@ export class RiderJobsService {
+           grossKobo: delivery.chargeKobo,
+           commissionKobo,
+           netKobo,
+-          status: 'PENDING',
++          status: isCashJob ? 'PAID_IN_CASH' : 'PENDING',
+           availableAt,
+         },
+       });
+ 
+       // ── The money, posted the moment the job is done ──────────────────────
+-      // If the customer did not prepay, the rider collected cash: that is a real
+-      // payment, settled here so revenue is never recognised for money nobody got.
+-      if (delivery.paymentStatus !== 'PAID') {
++      //
++      // CASH-ON-DELIVERY IS NOT A PAYMENT TO US. The rider collected the notes at
++      // the door, so the company does not hold that cash — the rider does. The
++      // honest entry is therefore:
++      //
++      //   Dr 1100 rider cash receivable   our commission, still in his pocket
++      //   Dr 5000 rider commission cost   the rider's share — he has been paid it
++      //   Cr 4000/4100 revenue            the full bill, recognised on delivery
++      //
++      // Nothing is credited to `2100 rider earnings payable`, because on a cash job
++      // no payable ever arises: he paid himself at the door. And the receivable is
++      // the commission alone, so it always equals what he actually owes us.
++      //
++      // and a RiderCashCommission row so the debt has a name, a due date and an
++      // amount the rider can see in the app. Nothing in this block assumes the
++      // money was ever banked.
++      let cashDebt: { id: string; amountKobo: bigint; dueAt: Date } | null = null;
++      if (isCashJob) {
+         const cashPayment = await tx.payment.create({
+           data: {
+             deliveryId: delivery.id,
+@@ -341,7 +363,16 @@ export class RiderJobsService {
+           delivery.priceSnapshot,
+         );
+         const revenueLines: LedgerLineInput[] = [
+-          { code: ACCOUNTS.CASH_CLEARING, debitKobo: delivery.chargeKobo, memo: `Cash collected on ${delivery.reference}` },
++          {
++            code: ACCOUNTS.RIDER_CASH_RECEIVABLE,
++            debitKobo: commissionKobo,
++            memo: `Commission held by rider on ${delivery.reference}`,
++          },
++          {
++            code: ACCOUNTS.RIDER_COMMISSION_COST,
++            debitKobo: netKobo,
++            memo: `Rider's share kept from the cash on ${delivery.reference}`,
++          },
+           { code: ACCOUNTS.DELIVERY_REVENUE, creditKobo: deliveryRevenue, memo: 'Delivery revenue' },
+         ];
+         if (surchargeRevenue > 0n) {
+@@ -363,11 +394,22 @@ export class RiderJobsService {
+           tx,
+         );
+         await tx.delivery.update({ where: { id: delivery.id }, data: { paymentStatus: 'PAID' } });
++
++        // The debt itself, created in the same transaction as the delivery: a job
++        // can never be DELIVERED without the rider's IOU existing.
++        const debt = await this.cashCommission.accrueForDelivery(tx, {
++          riderId,
++          deliveryId: delivery.id,
++          amountKobo: commissionKobo,
++        });
++        if (debt) cashDebt = { id: debt.id, amountKobo: debt.amountKobo, dueAt: debt.dueAt };
+       }
+ 
+       // The rider's share becomes a liability of the company, not an expense paid
+       // out of thin air: Dr rider commission cost / Cr rider earnings payable.
+-      await this.ledger.post(
++      // A cash job already settled that payable above (he kept his share), so
++      // posting it here as well would credit him twice for the same money.
++      if (!isCashJob) await this.ledger.post(
+         {
+           eventType: 'EARNING_ACCRUAL',
+           description: `Rider accrual for delivery ${delivery.reference}`,
+@@ -381,16 +423,27 @@ export class RiderJobsService {
+         tx,
+       );
+ 
++      /*
++       * Free again the moment the job is done — unless this very job was a cash
++       * one that pushed him past his deadline mid-delivery. In that case the sweep
++       * has already paused him and re-onlining him here would undo the pause.
++       */
++      const stillBlocked = await tx.rider.findUnique({
++        where: { id: riderId },
++        select: { cashBlockedAt: true },
++      });
+       await tx.rider.update({
+         where: { id: riderId },
+-        // Free again the moment the job is done, so the next offer can arrive.
+-        data: { availability: 'ONLINE', completedCount: { increment: 1 } },
++        data: {
++          availability: stillBlocked?.cashBlockedAt ? 'OFFLINE' : 'ONLINE',
++          completedCount: { increment: 1 },
++        },
+       });
+ 
+       return { delivery: await tx.delivery.findUniqueOrThrow({
+         where: { id: delivery.id },
+         include: { statusHistory: { orderBy: { createdAt: 'asc' } }, earning: true },
+-      }), earning };
++      }), earning, cashDebt };
+     });
+ 
+     this.logger.log(
+@@ -413,7 +466,23 @@ export class RiderJobsService {
+         netFormatted: formatNaira(updated.earning.netKobo),
+         availableAt: updated.earning.availableAt,
+         status: updated.earning.status,
++        /** Cash job: this share is already in the rider's hand, not owed to him. */
++        paidInCash: updated.earning.status === 'PAID_IN_CASH',
+       },
++      /*
++       * On a cash job the rider now owes the company its commission. Telling him
++       * at the moment it happens — with the amount and the deadline — is the
++       * difference between a debt he clears and a debt that surprises him a week
++       * later when his account is paused.
++       */
++      cashCommission: updated.cashDebt
++        ? {
++            amountKobo: updated.cashDebt.amountKobo.toString(),
++            amountFormatted: formatNaira(updated.cashDebt.amountKobo),
++            dueAt: updated.cashDebt.dueAt,
++            message: `You are holding ${formatNaira(updated.cashDebt.amountKobo)} of company commission from this cash delivery.`,
++          }
++        : null,
+     };
+   }
+ 
+diff --git a/backend/src/riders/riders.module.ts b/backend/src/riders/riders.module.ts
+index a3e4512..5ededa6 100644
+--- a/backend/src/riders/riders.module.ts
++++ b/backend/src/riders/riders.module.ts
+@@ -1,4 +1,5 @@
+ import { Module } from '@nestjs/common';
++import { CashCommissionModule } from '../cash/cash-commission.module';
+ import { RidersController } from './riders.controller';
+ import { RidersService } from './riders.service';
+ import { AdminRidersController } from './admin-riders.controller';
+@@ -9,7 +10,7 @@ import { TrackingModule } from '../tracking/tracking.module';
+ 
+ @Module({
+   // Riders upload documents, staff read them back: both need the private store.
+-  imports: [StorageModule, DispatchModule, TrackingModule],
++  imports: [StorageModule, DispatchModule, TrackingModule, CashCommissionModule],
+   controllers: [RidersController, AdminRidersController],
+   providers: [RidersService, AdminRidersService],
+   exports: [RidersService],
+diff --git a/backend/src/riders/riders.service.ts b/backend/src/riders/riders.service.ts
+index 813b414..9280f0c 100644
+--- a/backend/src/riders/riders.service.ts
++++ b/backend/src/riders/riders.service.ts
+@@ -5,6 +5,7 @@ import { AppError } from '../common/errors/app-error';
+ import { StorageService } from '../storage/storage.service';
+ import { DispatchService } from '../dispatch/dispatch.service';
+ import { TrackingService } from '../tracking/tracking.service';
++import { CashCommissionService } from '../cash/cash-commission.service';
+ 
+ /** Documents a rider must have approved before they may go online. */
+ export const REQUIRED_DOCUMENTS = ['NIN', 'DRIVERS_LICENCE', 'VEHICLE_REGISTRATION'] as const;
+@@ -28,6 +29,7 @@ export class RidersService {
+     private readonly storage: StorageService,
+     private readonly dispatch: DispatchService,
+     private readonly tracking: TrackingService,
++    private readonly cashCommission: CashCommissionService,
+   ) {}
+ 
+   async profile(riderId: string) {
+@@ -122,6 +124,15 @@ export class RidersService {
+     if (rider.user.status !== 'ACTIVE') {
+       throw AppError.forbidden('Your account is not active. Contact support.');
+     }
++    /*
++     * The cash-commission pause. Checked here — not only in dispatch — because a
++     * rider who can go "online" and then receives nothing will file a support
++     * ticket; a refusal with a reason tells him exactly what to pay and where.
++     */
++    const cashBlock = await this.cashCommission.workBlockReason(riderId);
++    if (cashBlock) {
++      throw AppError.forbidden(cashBlock, 'CASH_COMMISSION_PAUSED');
++    }
+     const approved = new Set(
+       rider.documents.filter((doc) => doc.status === 'APPROVED').map((doc) => doc.docType),
+     );
+@@ -258,7 +269,12 @@ export class RidersService {
+         .filter((row) => statuses.includes(row.status))
+         .reduce((total, row) => total + (row._sum[field] ?? 0n), 0n);
+ 
+-    const earned = ['PENDING', 'AVAILABLE', 'PAID'];
++    /*
++     * PAID_IN_CASH belongs here even though that money is not withdrawable: these
++     * totals answer "what has this rider earned", and a cash job is earnings he
++     * has already been given. Leaving it out would understate his whole history.
++     */
++    const earned = ['PENDING', 'AVAILABLE', 'PAID', 'PAID_IN_CASH'];
+     const pendingKobo = sumFor(['PENDING'], 'netKobo');
+     const availableKobo = sumFor(['AVAILABLE'], 'netKobo');
+     const adjustmentsKobo = adjustmentTotals._sum?.amountKobo ?? 0n;
+diff --git a/backend/test/cash-commission.e2e.spec.ts b/backend/test/cash-commission.e2e.spec.ts
+new file mode 100644
+index 0000000..7105339
+--- /dev/null
++++ b/backend/test/cash-commission.e2e.spec.ts
+@@ -0,0 +1,361 @@
++import type { INestApplication } from '@nestjs/common';
++import request from 'supertest';
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
++import { createHash } from 'node:crypto';
++import type { PrismaService } from '../src/infra/prisma/prisma.service';
++import type { RedisService } from '../src/infra/redis/redis.service';
++import type { PasswordService } from '../src/auth/password.service';
++import { LedgerService } from '../src/ledger/ledger.service';
++import { EarningsScheduler } from '../src/withdrawals/earnings.scheduler';
++import { CashCommissionService } from '../src/cash/cash-commission.service';
++import { createTestApp } from './helpers/app';
++import {
++  clearRateLimits,
++  createApprovedRider,
++  createStaff,
++  registerAndActivateCustomer,
++  resetUsers,
++} from './helpers/auth-test-helpers';
++
++/**
++ * RIDER CASH COMMISSION — the company's 5% on cash-on-delivery
++ * ─────────────────────────────────────────────────────────────────────────────
++ * The promise this suite proves, in the order a rider lives it:
++ *
++ *   1. He completes a cash job and is told, in that response, how much of the
++ *      company's money he is now holding and when it is due.
++ *   2. That debt is a row and a real receivable in the ledger — not a comment.
++ *   3. His cash earnings never become withdrawable, so the platform cannot pay
++ *      him the same kobo twice.
++ *   4. He clears it (from his balance, or by declaring a transfer) and his
++ *      account comes back on its own.
++ *   5. If he does not, the sweep pauses him automatically after the grace period,
++ *      he cannot go online or accept a job, and clearing it un-pauses him with no
++ *      staff member involved.
++ */
++describe('cash-on-delivery commission', () => {
++  let app: INestApplication;
++  let prisma: PrismaService;
++  let redis: RedisService;
++  let passwords: PasswordService;
++  let ledger: LedgerService;
++  let earnings: EarningsScheduler;
++  let cash: CashCommissionService;
++
++  const PICKUP = { address: '12 Adeola Odeku Street, Victoria Island', lat: 6.4281, lng: 3.4219 };
++  const DEST = { address: '5 Bode Thomas Street, Surulere', lat: 6.4969, lng: 3.3481 };
++
++  beforeAll(async () => {
++    ({ app, prisma, redis, passwords } = await createTestApp());
++    ledger = app.get(LedgerService);
++    earnings = app.get(EarningsScheduler);
++    cash = app.get(CashCommissionService);
++  });
++
++  afterAll(async () => {
++    await app.close();
++  });
++
++  beforeEach(async () => {
++    await resetUsers(prisma);
++    await clearRateLimits(redis);
++  });
++
++  const as = (token: string) => ({ Authorization: `Bearer ${token}` });
++  const balanceOf = (code: string) => ledger.accountBalance(code);
++
++  const book = async (token: string) => {
++    const res = await request(app.getHttpServer())
++      .post('/api/v1/deliveries')
++      .set(as(token))
++      .send({
++        deliveryType: 'STANDARD',
++        pickup: { ...PICKUP, contactName: 'Ada Okafor', contactPhone: '+2348039876543' },
++        destination: { ...DEST, contactName: 'Chinedu Eze', contactPhone: '+2348069876543' },
++        packageCategory: 'DOCUMENTS',
++        packageDescription: 'Signed contracts',
++        packageWeightKg: 0.5,
++        recipientName: 'Chinedu Eze',
++        recipientPhone: '+2348069876543',
++        acceptTerms: true,
++        paymentMethod: 'CASH',
++      })
++      .expect(201);
++    return { id: res.body.id as string, reference: res.body.reference as string, chargeKobo: BigInt(res.body.chargeKobo) };
++  };
++
++  /** Books, assigns and completes one job. `prepaid` decides which money path it takes. */
++  const runJob = async (riderToken: string, riderId: string, options: { prepaid?: boolean } = {}) => {
++    const customer = await registerAndActivateCustomer(app);
++    const delivery = await book(customer.accessToken);
++    await prisma.delivery.update({
++      where: { id: delivery.id },
++      data: {
++        riderId,
++        status: 'ARRIVED_AT_DESTINATION',
++        ...(options.prepaid ? { paymentStatus: 'PAID' as const } : {}),
++        otpHash: createHash('sha256').update('123456').digest('hex'),
++      },
++    });
++    const res = await request(app.getHttpServer())
++      .post(`/api/v1/rider/jobs/${delivery.id}/complete`)
++      .set(as(riderToken))
++      .send({ otp: '123456' })
++      .expect(201);
++    const debt = await prisma.riderCashCommission.findUnique({ where: { deliveryId: delivery.id } });
++    return { delivery, body: res.body, debt };
++  };
++
++  const riderWithCashJob = async (options: { prepaid?: boolean; withDocuments?: boolean } = {}) => {
++    const rider = await createApprovedRider(prisma, passwords, app, {
++      withDocuments: options.withDocuments ?? false,
++    });
++    const job = await runJob(rider.accessToken, rider.riderId, options);
++    const earning = await prisma.riderEarning.findFirstOrThrow({ where: { deliveryId: job.delivery.id } });
++    const debt = await prisma.riderCashCommission.findFirstOrThrow({
++      where: { deliveryId: job.delivery.id },
++    });
++    return { rider, job, earning, debt };
++  };
++
++  /* ────────────────── 1. the debt exists, and he is told ────────────────── */
++
++  it('tells the rider what he now owes, and books it as a receivable', async () => {
++    const { rider, job, earning, debt } = await riderWithCashJob();
++
++    // In the completion response — before he leaves the doorstep.
++    expect(job.body.cashCommission).not.toBeNull();
++    expect(job.body.cashCommission.amountKobo).toBe(debt.amountKobo.toString());
++    expect(job.body.cashCommission.message).toContain('commission');
++
++    // The amount is exactly the commission, not the whole bill.
++    expect(debt.amountKobo).toBe(earning.commissionKobo);
++    expect(debt.amountKobo + earning.netKobo).toBe(job.delivery.chargeKobo);
++    expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(debt.amountKobo);
++
++    // The dashboard view: a number, a deadline, and a way out.
++    const summary = await request(app.getHttpServer())
++      .get('/api/v1/rider/cash')
++      .set(as(rider.accessToken))
++      .expect(200);
++    expect(summary.body.outstandingKobo).toBe(debt.amountKobo.toString());
++    expect(summary.body.outstandingCount).toBe(1);
++    expect(summary.body.blocked).toBe(false);
++    expect(summary.body.debts[0].reference).toBe(job.delivery.reference);
++    expect(summary.body.debts[0].isOverdue).toBe(false);
++    expect(summary.body.message).toContain(summary.body.formatted.outstanding);
++
++    expect(await balanceOf('2100_RIDER_EARNINGS_PAYABLE')).toBe(0n);
++    const trial = await ledger.trialBalance();
++    expect(trial.balanced).toBe(true);
++  });
++
++  /* ────────────────── 2. clearing it from earnings ────────────────── */
++
++  it('lets him clear the debt from earnings, and pays out less afterwards', async () => {
++    const rider = await createApprovedRider(prisma, passwords, app, { withDocuments: false });
++
++    // First a prepaid job, so he has withdrawable earnings sitting with us.
++    await runJob(rider.accessToken, rider.riderId, { prepaid: true });
++    const prepaidEarning = await prisma.riderEarning.findFirstOrThrow({
++      where: { riderId: rider.riderId, status: 'PENDING' },
++    });
++    await prisma.riderEarning.update({
++      where: { id: prepaidEarning.id },
++      data: { availableAt: new Date(Date.now() - 1000) },
++    });
++    await earnings.releaseMatured();
++
++    // Then a cash job, which puts him in our debt.
++    const { debt } = await runJob(rider.accessToken, rider.riderId);
++    if (!debt) throw new Error('the cash job created no commission debt');
++    expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(debt.amountKobo);
++
++    const summary = await request(app.getHttpServer())
++      .get('/api/v1/rider/cash')
++      .set(as(rider.accessToken))
++      .expect(200);
++    expect(summary.body.offsettableKobo).toBe(prepaidEarning.netKobo.toString());
++
++    const settled = await request(app.getHttpServer())
++      .post('/api/v1/rider/cash/settle-from-earnings')
++      .set(as(rider.accessToken))
++      .send({})
++      .expect(201);
++    expect(settled.body.stillOwingKobo).toBe('0');
++    expect(settled.body.blocked).toBe(false);
++
++    // The receivable is gone and the payable shrank by the same amount: the two
++    // debts cancelled instead of one of them being invented.
++    expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(0n);
++    expect(await balanceOf('2100_RIDER_EARNINGS_PAYABLE')).toBe(
++      prepaidEarning.netKobo - debt.amountKobo,
++    );
++
++    // And the withdrawal screen now shows less money, because a negative
++    // adjustment was recorded — he cannot settle and then withdraw it too.
++    const money = await request(app.getHttpServer())
++      .get('/api/v1/rider/earnings')
++      .set(as(rider.accessToken))
++      .expect(200);
++    expect(money.body.withdrawableKobo).toBe((prepaidEarning.netKobo - debt.amountKobo).toString());
++
++    // Tapping again is a clear message, not a second settlement.
++    const again = await request(app.getHttpServer())
++      .post('/api/v1/rider/cash/settle-from-earnings')
++      .set(as(rider.accessToken))
++      .send({})
++      .expect(409);
++    expect(again.body.error.code).toBe('NOTHING_OWED');
++
++    const trial = await ledger.trialBalance();
++    expect(trial.balanced).toBe(true);
++  });
++
++  it('refuses an offset when the balance cannot cover the whole debt', async () => {
++    const { rider } = await riderWithCashJob();
++    const res = await request(app.getHttpServer())
++      .post('/api/v1/rider/cash/settle-from-earnings')
++      .set(as(rider.accessToken))
++      .send({})
++      .expect(409);
++    expect(res.body.error.code).toBe('INSUFFICIENT_BALANCE');
++    // Nothing was touched.
++    expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBeGreaterThan(0n);
++  });
++
++  /* ────────────────── 3. declaring a transfer ────────────────── */
++
++  it('accepts a declared transfer with a reference and books it to clearing, not to the bank', async () => {
++    const { rider, debt } = await riderWithCashJob();
++
++    // No reference, no settlement: an unreconcilable payment is not a payment.
++    const noRef = await request(app.getHttpServer())
++      .post('/api/v1/rider/cash/declare-payment')
++      .set(as(rider.accessToken))
++      .send({ method: 'BANK_TRANSFER' })
++      .expect(422);
++    expect(noRef.body.error.code).toBe('VALIDATION_FAILED');
++
++    const settled = await request(app.getHttpServer())
++      .post('/api/v1/rider/cash/declare-payment')
++      .set(as(rider.accessToken))
++      .send({ method: 'BANK_TRANSFER', reference: 'GTB-20261130-8842' })
++      .expect(201);
++    expect(settled.body.stillOwingKobo).toBe('0');
++
++    // Money we have been told about but have not matched to a statement is not
++    // in the bank account yet.
++    expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(0n);
++    expect(await balanceOf('1000_CASH_CLEARING')).toBe(debt.amountKobo);
++    expect(await balanceOf('1030_BANK_MAIN')).toBe(0n);
++
++    const stored = await prisma.riderCashCommission.findUniqueOrThrow({ where: { id: debt.id } });
++    expect(stored.status).toBe('SETTLED');
++    expect(stored.method).toBe('BANK_TRANSFER');
++    expect(stored.reference).toBe('GTB-20261130-8842');
++
++    const trial = await ledger.trialBalance();
++    expect(trial.balanced).toBe(true);
++  });
++
++  /* ────────────────── 4. the automatic pause ────────────────── */
++
++  it('pauses the account when the debt is overdue, blocks work, and un-pauses itself on payment', async () => {
++    // Documents approved, so the only thing standing between him and going online
++    // is the debt — which is exactly what this test is about.
++    const { rider, debt } = await riderWithCashJob({ withDocuments: true });
++
++    // Two weeks later: still unpaid.
++    const later = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
++    const sweep = await cash.enforceGrace(later);
++    expect(sweep.paused).toBe(1);
++
++    const paused = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
++    expect(paused.cashBlockedAt).not.toBeNull();
++    // Going online is refused, in words the rider can act on.
++    expect(paused.availability).not.toBe('ONLINE');
++
++    const goOnline = await request(app.getHttpServer())
++      .post('/api/v1/rider/availability')
++      .set(as(rider.accessToken))
++      .send({ availability: 'ONLINE' })
++      .expect(403);
++    expect(goOnline.body.error.code).toBe('CASH_COMMISSION_PAUSED');
++    expect(goOnline.body.error.message).toContain('commission');
++
++    const summary = await request(app.getHttpServer())
++      .get('/api/v1/rider/cash')
++      .set(as(rider.accessToken))
++      .expect(200);
++    expect(summary.body.blocked).toBe(true);
++    expect(summary.body.message).toContain('Paused');
++
++    // Once is enough: the sweep is idempotent and does not re-pause him.
++    expect((await cash.enforceGrace(later)).paused).toBe(0);
++
++    // He pays. Nobody at the office does anything.
++    const settled = await request(app.getHttpServer())
++      .post('/api/v1/rider/cash/declare-payment')
++      .set(as(rider.accessToken))
++      .send({ method: 'BANK_TRANSFER', reference: 'UBA-77120' })
++      .expect(201);
++    expect(settled.body.unblocked).toBe(true);
++
++    const released = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
++    expect(released.cashBlockedAt).toBeNull();
++
++    // And he can go back to work immediately.
++    await request(app.getHttpServer())
++      .post('/api/v1/rider/availability')
++      .set(as(rider.accessToken))
++      .send({ availability: 'ONLINE' })
++      .expect(201);
++
++    const after = await request(app.getHttpServer())
++      .get('/api/v1/rider/cash')
++      .set(as(rider.accessToken))
++      .expect(200);
++    expect(after.body.outstandingKobo).toBe('0');
++    expect(after.body.settledCount).toBe(1);
++    expect(after.body.blocked).toBe(false);
++    expect(after.body.debts[0].paymentReference).toBe('UBA-77120');
++    expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(0n);
++    expect(debt.amountKobo).toBeGreaterThan(0n);
++  });
++
++  it('never pauses a rider inside the grace period', async () => {
++    const { rider } = await riderWithCashJob();
++    const sweep = await cash.enforceGrace(new Date(Date.now() + 24 * 60 * 60 * 1000));
++    expect(sweep.paused).toBe(0);
++    const fresh = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
++    expect(fresh.cashBlockedAt).toBeNull();
++  });
++
++  /* ────────────────── 5. the office view ────────────────── */
++
++  it('gives finance the total owed and how much of it is late', async () => {
++    const { debt } = await riderWithCashJob();
++    const staff = await createStaff(prisma, passwords, ['FINANCE_MANAGER']);
++    const login = await request(app.getHttpServer())
++      .post('/api/v1/auth/login')
++      .send({ identifier: staff.email, password: staff.password, audience: 'ADMIN' })
++      .expect(201);
++
++    const totals = await request(app.getHttpServer())
++      .get('/api/v1/admin/finance/cash-commissions/summary')
++      .set(as(login.body.accessToken))
++      .expect(200);
++    expect(totals.body.outstandingKobo).toBe(debt.amountKobo.toString());
++    expect(totals.body.outstandingCount).toBe(1);
++    expect(totals.body.overdueCount).toBe(0);
++    expect(totals.body.graceDays).toBe(7);
++
++    // A rider cannot reach the office view at all.
++    const other = await createApprovedRider(prisma, passwords, app, { withDocuments: false });
++    await request(app.getHttpServer())
++      .get('/api/v1/admin/finance/cash-commissions/summary')
++      .set(as(other.accessToken))
++      .expect(403);
++  });
++});
+diff --git a/backend/test/dispatch.e2e.spec.ts b/backend/test/dispatch.e2e.spec.ts
+index 54e8233..24f5446 100644
+--- a/backend/test/dispatch.e2e.spec.ts
++++ b/backend/test/dispatch.e2e.spec.ts
+@@ -663,7 +663,18 @@ describe('Phase 4 — rider portal, offers and the delivery workflow', () => {
+       const earning = await prisma.riderEarning.findUniqueOrThrow({ where: { deliveryId: delivery.id } });
+       const deliveryRow = await prisma.delivery.findUniqueOrThrow({ where: { id: delivery.id } });
+       expect(earning.netKobo + earning.commissionKobo).toBe(deliveryRow.chargeKobo);
+-      expect(earning.status).toBe('PENDING');
++      /*
++       * This job was not prepaid, so the rider collected cash at the door: his
++       * earning is PAID_IN_CASH (never withdrawable, because he already has it),
++       * and the commission he is holding is recorded as a debt with a due date.
++       */
++      expect(earning.status).toBe('PAID_IN_CASH');
++      const owed = await prisma.riderCashCommission.findUniqueOrThrow({
++        where: { deliveryId: delivery.id },
++      });
++      expect(owed.amountKobo).toBe(earning.commissionKobo);
++      expect(owed.status).toBe('OUTSTANDING');
++      expect(done.body.cashCommission.amountKobo).toBe(owed.amountKobo.toString());
+ 
+       // A second completion must not create a second payment.
+       await request(app.getHttpServer())
+diff --git a/backend/test/health.e2e.spec.ts b/backend/test/health.e2e.spec.ts
+index b44a6a6..6de4f94 100644
+--- a/backend/test/health.e2e.spec.ts
++++ b/backend/test/health.e2e.spec.ts
+@@ -57,7 +57,8 @@ describe('GET /health (integration)', () => {
+     ]);
+     expect(roles).toBe(5);
+     expect(permissions).toBeGreaterThanOrEqual(30);
+-    expect(accounts).toBe(16);
++    // 17 since the rider cash-commission receivable (1100) joined the chart.
++    expect(accounts).toBe(17);
+     expect(zones).toBeGreaterThanOrEqual(3);
+     expect(pricing).toBeGreaterThanOrEqual(1);
+   });
+diff --git a/backend/test/helpers/auth-test-helpers.ts b/backend/test/helpers/auth-test-helpers.ts
+index 04f1680..6fc405d 100644
+--- a/backend/test/helpers/auth-test-helpers.ts
++++ b/backend/test/helpers/auth-test-helpers.ts
+@@ -34,7 +34,7 @@ export async function resetUsers(prisma: PrismaService): Promise<void> {
+     'ticket_messages', 'support_tickets', 'complaints', 'reviews', 'promo_redemptions',
+     'delivery_proofs', 'delivery_status_history', 'delivery_assignments',
+     'delivery_stops', 'delivery_items',
+-    'rider_earnings', 'rider_adjustments', 'withdrawals',
++    'rider_cash_commissions', 'rider_earnings', 'rider_adjustments', 'withdrawals',
+     'refunds', 'payments', 'payment_webhooks',
+     'ledger_lines', 'journal_entries',
+     'rider_locations', 'rider_documents', 'vehicles',
+diff --git a/backend/test/payments.e2e.spec.ts b/backend/test/payments.e2e.spec.ts
+index 2efd235..7fdc9d5 100644
+--- a/backend/test/payments.e2e.spec.ts
++++ b/backend/test/payments.e2e.spec.ts
+@@ -394,14 +394,26 @@ describe('Phase 7 — payments, wallet and ledger', () => {
+   /* ─────────────────── 5. earnings, withdrawals, payout ─────────────────── */
+ 
+   describe('rider earnings and withdrawals', () => {
+-    /** Completes a delivery as a rider and returns what was accrued. */
+-    const completeJob = async () => {
++    /**
++     * Completes a delivery as a rider and returns what was accrued.
++     *
++     * Defaults to a PREPAID job, because that is the only kind whose earnings can
++     * reach a withdrawal: on a cash job the rider already holds the money, so the
++     * earning is PAID_IN_CASH and never becomes withdrawable. Pass `prepaid: false`
++     * for the cash-on-delivery path.
++     */
++    const completeJob = async (options: { prepaid?: boolean } = {}) => {
++      const prepaid = options.prepaid ?? true;
+       const rider = await createApprovedRider(prisma, passwords, app, { withDocuments: false });
+       const customer = await registerAndActivateCustomer(app);
+       const delivery = await book(customer.accessToken);
+       await prisma.delivery.update({
+         where: { id: delivery.id },
+-        data: { riderId: rider.riderId, status: 'ARRIVED_AT_DESTINATION' },
++        data: {
++          riderId: rider.riderId,
++          status: 'ARRIVED_AT_DESTINATION',
++          ...(prepaid ? { paymentStatus: 'PAID' as const } : {}),
++        },
+       });
+ 
+       const otp = '123456';
+@@ -417,11 +429,17 @@ describe('Phase 7 — payments, wallet and ledger', () => {
+         .send({ otp })
+         .expect(201);
+ 
+-      return { rider, customer, delivery, earning: done.body.earning };
++      return {
++        rider,
++        customer,
++        delivery,
++        earning: done.body.earning,
++        cashCommission: done.body.cashCommission,
++      };
+     };
+ 
+     it('accrues the rider’s share as a liability and holds it', async () => {
+-      const { rider, delivery, earning } = await completeJob();
++      const { rider, delivery, earning } = await completeJob({ prepaid: true });
+ 
+       const stored = await prisma.riderEarning.findFirstOrThrow({ where: { deliveryId: delivery.id } });
+       expect(stored.status).toBe('PENDING');
+@@ -431,8 +449,6 @@ describe('Phase 7 — payments, wallet and ledger', () => {
+       // The company owes the rider; it has not paid them yet.
+       expect(await balanceOf('2100_RIDER_EARNINGS_PAYABLE')).toBe(stored.netKobo);
+       expect(await balanceOf('5000_RIDER_COMMISSION_COST')).toBe(stored.netKobo);
+-      // Cash-on-delivery: the delivery was not prepaid, so completion books revenue.
+-      expect(await balanceOf('1000_CASH_CLEARING')).toBe(delivery.chargeKobo);
+ 
+       const summary = await request(app.getHttpServer())
+         .get('/api/v1/rider/earnings')
+@@ -443,6 +459,48 @@ describe('Phase 7 — payments, wallet and ledger', () => {
+       await expectBooksBalanced();
+     });
+ 
++    /*
++     * CASH-ON-DELIVERY IS ITS OWN CASE. The rider collected the notes at the door,
++     * so he has already been paid his share and he is holding the company's
++     * commission. Both halves have to be true at once or the platform either pays
++     * him twice or loses the commission.
++     */
++    it('keeps a cash job’s earnings out of the withdrawal queue and records the commission he owes', async () => {
++      const { rider, delivery, earning, cashCommission } = await completeJob({ prepaid: false });
++
++      const stored = await prisma.riderEarning.findFirstOrThrow({ where: { deliveryId: delivery.id } });
++      expect(stored.status).toBe('PAID_IN_CASH');
++      expect(earning.status).toBe('PAID_IN_CASH');
++      expect(earning.paidInCash).toBe(true);
++
++      // He owes us exactly the commission, with a deadline, and he is told so.
++      const debt = await prisma.riderCashCommission.findUniqueOrThrow({
++        where: { deliveryId: delivery.id },
++      });
++      expect(debt.amountKobo).toBe(stored.commissionKobo);
++      expect(debt.status).toBe('OUTSTANDING');
++      expect(debt.dueAt.getTime()).toBeGreaterThan(Date.now());
++      expect(cashCommission.amountKobo).toBe(debt.amountKobo.toString());
++
++      // The receivable is the commission — not the whole bill, which he kept.
++      expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(stored.commissionKobo);
++      // His share was settled by the cash in his hand: nothing is payable to him.
++      expect(await balanceOf('2100_RIDER_EARNINGS_PAYABLE')).toBe(0n);
++      // Cash the company never banked is not sitting in a cash account.
++      expect(await balanceOf('1000_CASH_CLEARING')).toBe(0n);
++
++      const summary = await request(app.getHttpServer())
++        .get('/api/v1/rider/earnings')
++        .set(as(rider.accessToken))
++        .expect(200);
++      expect(summary.body.pendingKobo).toBe('0');
++      expect(summary.body.availableKobo).toBe('0');
++      // He cannot withdraw money he is already holding.
++      expect(summary.body.withdrawableKobo).toBe('0');
++
++      await expectBooksBalanced();
++    });
++
+     it('becomes withdrawable after the hold, and is paid through approval', async () => {
+       const { rider, delivery } = await completeJob();
+       const earning = await prisma.riderEarning.findFirstOrThrow({ where: { deliveryId: delivery.id } });
+diff --git a/documentation/CASH-COMMISSION.md b/documentation/CASH-COMMISSION.md
+new file mode 100644
+index 0000000..bac699b
+--- /dev/null
++++ b/documentation/CASH-COMMISSION.md
+@@ -0,0 +1,174 @@
++# Cash-on-delivery commission
++
++**What this answers.** On a cash-on-delivery job the rider collects the money at the
++door. The company's commission on that job never reaches a bank account — it sits in
++the rider's pocket until he pays it over. This document describes how the platform
++guarantees that commission is collected, how the rider is told about it, and how his
++account pauses and un-pauses itself.
++
++---
++
++## 1. The rule, in one paragraph
++
++Every cash job creates a **debt the rider owes the company**: one
++`rider_cash_commissions` row, dated, priced at exactly the commission on that job.
++The debt is visible on his dashboard with the amount and the due date. He clears it
++one of three ways — out of earnings we already hold, by declaring a bank transfer, or
++by handing cash to an agent. If he has not cleared it after the grace period
++(`CASH_COMMISSION_GRACE_DAYS`, 7 by default) his account is **paused automatically**;
++the moment the debt is settled it is **released automatically**. No staff member is
++needed for either.
++
++---
++
++## 2. What changed in the money model
++
++Before this, a cash job posted:
++
++```
++Dr 1000_CASH_CLEARING      (whole bill)   ← "we have the cash"
++Cr 4000_DELIVERY_REVENUE
++```
++
++and separately credited the rider's net earnings as a payable. Both were wrong for a
++cash job: the company never received that cash, and the rider had already paid himself
++his share out of it. Nothing recorded the fact that the rider was holding our money.
++
++Now, on completion of a cash job:
++
++```
++Dr 1100_RIDER_CASH_RECEIVABLE   commission   ← the money in his hand that is ours
++Dr 5000_RIDER_COMMISSION_COST   net          ← his share; he was paid at the door
++Cr 4000/4100 revenue            whole bill   ← revenue recognised on delivery
++```
++
++and the rider's earning is written as `PAID_IN_CASH` instead of `PENDING`.
++
++Consequences, all intentional:
++
++| Thing | Before | Now |
++| --- | --- | --- |
++| Rider's cash earnings in "withdrawable" | yes (could be paid out twice) | **no** — he already has the money |
++| `2100_RIDER_EARNINGS_PAYABLE` for a cash job | credited | never touched (no payables arises) |
++| `1100_RIDER_CASH_RECEIVABLE` | did not exist | equals the sum of outstanding debts, to the kobo |
++| Commission owed by a rider | invisible | a row, a screen, a deadline, an automatic pause |
++
++Prepaid (gateway or wallet) jobs are untouched: their earnings still go `PENDING →
++AVAILABLE → PAID` through the withdrawal flow.
++
++---
++
++## 3. The rider's side
++
++**`/rider/cash`** ("Cash owed" in the nav)
++
++* what he owes, how many jobs that is, and the next due date;
++* **Take it from my earnings** — nets the two debts off. Offsets are oldest-first and
++  never partial, so "you owe on 2 jobs" is always true. A negative `RiderAdjustment`
++  is recorded, so the withdrawal screen immediately shows less: he cannot settle and
++  then withdraw the same kobo.
++* **I have sent a transfer** — records the bank reference and settles at once; finance
++  reconciles it later against `1000_CASH_CLEARING` (see §5);
++* the statement, one line per cash job.
++
++**Completion screen.** The completion response carries
++`cashCommission: { amountKobo, dueAt, message }` and the app sends him straight to
++Cash owed with a warning toast, instead of the usual "you earned ₦X" — because on a
++cash job he has already been paid, and telling him otherwise is a lie.
++
++**Overview.** A card shows the running total owed; if the pause has fired, a red banner
++says exactly what to pay to get back to work.
++
++---
++
++## 4. The grace period and the pause
++
++`CashCommissionScheduler` runs the same way as the earnings sweep: once at boot, then
++every 60 seconds (`CASH_COMMISSION_SCHEDULER=off` disables it), and lazily on the read
++paths.
++
++* **Pause:** every rider with an `OUTSTANDING` debt past its `dueAt` is paused:
++  `riders.cashBlockedAt` is stamped and, if he was `ONLINE`, he is set `OFFLINE`.
++* A rider **mid-delivery keeps the job** — a customer's parcel in transit outranks
++  bookkeeping. He is blocked from new work instead.
++* **Blocked means blocked in three places:** `/rider/availability` refuses `ONLINE`
++  with `CASH_COMMISSION_PAUSED` and a sentence naming the amount; the dispatcher's
++  candidate query excludes `cashBlockedAt` riders; accepting an offer that was already
++  on his phone is refused too.
++* **Release:** settling the last debt clears `cashBlockedAt` in the same transaction
++  and logs it. Nothing else is required — he taps "Go online" and he is back.
++* `CASH_COMMISSION_GRACE_DAYS=0` switches the automatic pause off while keeping the
++  debt, the screen and the manual tools.
++
++`dueAt` is stored per debt at the moment it is created, so changing the setting can
++never move a deadline a rider is already racing.
++
++---
++
++## 5. Why a declared transfer credits "clearing" and not the bank
++
++A rider saying "I have sent it" is a declaration, not a reconciliation. The journal
++therefore posts:
++
++```
++Dr 1000_CASH_CLEARING     (amount)   ← money we have been told about, not yet matched
++Cr 1100_RIDER_CASH_RECEIVABLE
++```
++
++exactly as the existing admin "record offline payment" flow does. The rider is not
++stranded waiting for an accountant to open a bank statement, and the books never claim
++cash the bank has not confirmed. Finance moves `1000 → 1030_BANK_MAIN` when the
++transfer lands on the statement.
++
++| Method | Debit | Credit |
++| --- | --- | --- |
++| `EARNINGS_OFFSET` | `2100_RIDER_EARNINGS_PAYABLE` | `1100_RIDER_CASH_RECEIVABLE` |
++| `BANK_TRANSFER` | `1000_CASH_CLEARING` | `1100_RIDER_CASH_RECEIVABLE` |
++| `CASH` (agent) | `1000_CASH_CLEARING` | `1100_RIDER_CASH_RECEIVABLE` |
++| `ADJUSTMENT` (write-off) | `4900_OTHER_INCOME` | `1100_RIDER_CASH_RECEIVABLE` |
++
++Every settlement is idempotent on the ids of the debts it clears, so a double tap
++returns "This commission has already been cleared", never a second journal entry.
++
++---
++
++## 6. The office's side
++
++**Admin → Finance → Cash owed**, or:
++
++| Endpoint | Permission | Purpose |
++| --- | --- | --- |
++| `GET /admin/finance/cash-commissions?status=OUTSTANDING\|OVERDUE\|SETTLED` | `finance:read` | the queue, with rider, job, amount, due date, pause state |
++| `GET /admin/finance/cash-commissions/summary` | `finance:read` | total held, total overdue, paused accounts, recovered to date |
++| `POST /admin/finance/cash-commissions/:riderId/settle` | `finance:refund:write` | record a handover (`CASH`) or a write-off (`ADJUSTMENT`) |
++| `POST /admin/finance/cash-commissions/run-sweep` | `finance:refund:write` | run the pause/release pass now |
++
++A rider cannot reach any of these; a support agent cannot wipe a debt.
++
++---
++
++## 7. Settings
++
++| Env | Default | Meaning |
++| --- | --- | --- |
++| `CASH_COMMISSION_GRACE_DAYS` | `7` | days before an unpaid debt pauses the account; `0` = never |
++| `CASH_COMMISSION_SCHEDULER` | on | `off` stops the automatic pause/release, keeps everything else |
++| `DEFAULT_COMMISSION_PCT` | `20` | the rate itself (a rider's own `commissionRatePct` wins) |
++
++> The platform's seeded default is 20%; set `DEFAULT_COMMISSION_PCT=5` if 5% is the
++> agreed rate. The debt is always the commission actually applied to that job, so
++> changing the rate changes future debts only.
++
++---
++
++## 8. Tests that prove it
++
++`backend/test/cash-commission.e2e.spec.ts` (7 tests) covers: the debt and its amount;
++the receivable in the ledger; the offset path and the reduced withdrawable balance; the
++insufficient-balance refusal; the declared transfer landing in clearing rather than the
++bank; the automatic pause, the go-online refusal, idempotency, and the automatic
++release; no pause inside the grace window; and the finance totals.
++
++`backend/test/payments.e2e.spec.ts` and `backend/test/dispatch.e2e.spec.ts` assert the
++`PAID_IN_CASH` earning and the debt at completion. `e2e/cash-owed.spec.ts` checks the
++rider's screen in a real browser.
+diff --git a/e2e/cash-owed.spec.ts b/e2e/cash-owed.spec.ts
+new file mode 100644
+index 0000000..b2d7574
+--- /dev/null
++++ b/e2e/cash-owed.spec.ts
+@@ -0,0 +1,46 @@
++import { expect, test } from 'playwright/test';
++
++/**
++ * THE RIDER'S CASH-COMMISSION SCREEN
++ *
++ * A five-second browser check to prove the screen the riders were promised
++ * actually exists and renders: the debt, the way to clear it, and the statement of
++ * cash jobs. The money rules themselves (offsetting, the automatic pause, the
++ * ledger) are proved in `backend/test/cash-commission.e2e.spec.ts`, which can point
++ * a clock two weeks into the future — something a browser test cannot.
++ *
++ * Prerequisites: API on :4000, web on :5173, demo rider seeded
++ * (`node scripts/seed-demo-phase4.mjs`).
++ */
++
++const WEB = process.env.WEB_URL ?? 'http://127.0.0.1:5173';
++const RIDER = { email: 'demo.rider@dispatch.test', password: 'Rider@12345' };
++
++test('the rider sees what he owes the company for cash jobs', async ({ page }) => {
++  await page.goto(`${WEB}/login?portal=rider`, { waitUntil: 'networkidle' });
++  await page.getByLabel(/email/i).fill(RIDER.email);
++  await page.getByLabel(/^password$/i).fill(RIDER.password);
++  await page.getByRole('button', { name: /sign in/i }).click();
++  await page.waitForURL('**/rider', { timeout: 30_000 });
++
++  // The nav entry is how a rider finds it without knowing the URL.
++  await page.getByRole('link', { name: 'Cash owed' }).first().click();
++  await page.waitForURL('**/rider/cash', { timeout: 30_000 });
++
++  await expect(page.getByRole('heading', { name: 'Cash commission' })).toBeVisible();
++  await expect(page.getByText('You owe')).toBeVisible();
++  await expect(page.getByText('How to clear it')).toBeVisible();
++  await expect(page.getByRole('button', { name: /enter reference/i })).toBeVisible();
++  // Whether or not he owes anything today, the statement of cash jobs is on screen.
++  await expect(page.getByText(/Cash jobs/i)).toBeVisible();
++
++  /*
++   * The figures rendered here came from `/rider/cash` — the screen has no fixtures
++   * and no hardcoded money, so a formatted naira amount is proof the endpoint
++   * answered for this rider.
++   */
++  await expect(page.getByText(/₦/).first()).toBeVisible();
++  await expect(page.getByText('Cleared to date')).toBeVisible();
++
++  await page.screenshot({ path: 'test-results/cash-owed-screen.png', fullPage: true });
++});
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 60a2d4f..993d015 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -20,6 +20,7 @@ import RiderHome from "./pages/rider/RiderHome";
+ import RiderOffersPage from "./pages/rider/OffersPage";
+ import RiderActiveJobPage from "./pages/rider/ActiveJobPage";
+ import RiderEarningsPage from "./pages/rider/EarningsPage";
++import RiderCashOwedPage from "./pages/rider/CashOwedPage";
+ import RiderDocumentsPage from "./pages/rider/DocumentsPage";
+ /**
+  * The admin screens are loaded on demand: they pull in Recharts, which nobody
+@@ -150,6 +151,8 @@ export default function App() {
+           <Route path="active" element={<RiderActiveJobPage />} />
+           <Route path="deliveries/:id/chat" element={<DeliveryChatPage portal="Rider" />} />
+           <Route path="earnings" element={<RiderEarningsPage />} />
++          {/* The commission he is holding after a cash delivery, and the way out. */}
++          <Route path="cash" element={<RiderCashOwedPage />} />
+           <Route path="documents" element={<RiderDocumentsPage />} />
+           <Route path="settings" element={<SettingsPage portal="Rider" />} />
+         </Route>
+diff --git a/frontend/src/hooks/usePayments.ts b/frontend/src/hooks/usePayments.ts
+index 07002d4..2300af8 100644
+--- a/frontend/src/hooks/usePayments.ts
++++ b/frontend/src/hooks/usePayments.ts
+@@ -367,3 +367,80 @@ export function usePayWithdrawal() {
+     onSuccess: () => invalidateMoney(queryClient),
+   });
+ }
++
++/* ─────────────────── cash-on-delivery commission ─────────────────── */
++
++export interface CashCommissionRow {
++  id: string;
++  riderId: string;
++  riderCode: string;
++  riderName: string;
++  riderPhone: string | null;
++  paused: boolean;
++  deliveryId: string;
++  reference: string;
++  amountKobo: string;
++  amountFormatted: string;
++  status: 'OUTSTANDING' | 'SETTLED';
++  dueAt: string;
++  isOverdue: boolean;
++  settledAt: string | null;
++  method: 'EARNINGS_OFFSET' | 'BANK_TRANSFER' | 'CASH' | 'ADJUSTMENT' | null;
++  paymentReference: string | null;
++}
++
++export interface CashCommissionTotals {
++  outstandingKobo: string;
++  outstandingCount: number;
++  overdueKobo: string;
++  overdueCount: number;
++  settledKobo: string;
++  settledCount: number;
++  pausedRiders: number;
++  graceDays: number;
++  formatted: { outstanding: string; overdue: string; settled: string };
++}
++
++/** Every cash job whose commission a rider has not paid over yet. */
++export function useCashCommissions(enabled: boolean, status: 'OUTSTANDING' | 'SETTLED' | 'OVERDUE' = 'OUTSTANDING', page = 1) {
++  return useQuery({
++    queryKey: ['admin', 'cash-commissions', status, page],
++    queryFn: () => api.get<{ items: CashCommissionRow[]; total: number; page: number; pageSize: number }>(
++      `/admin/finance/cash-commissions?status=${status}&page=${page}&pageSize=50`,
++    ),
++    enabled,
++    placeholderData: keepPreviousData,
++  });
++}
++
++export function useCashCommissionTotals(enabled: boolean) {
++  return useQuery({
++    queryKey: ['admin', 'cash-commissions', 'summary'],
++    queryFn: () => api.get<CashCommissionTotals>('/admin/finance/cash-commissions/summary'),
++    enabled,
++  });
++}
++
++/**
++ * Staff marking a debt settled. Method CASH means the rider physically handed the
++ * money to an agent; ADJUSTMENT is a deliberate write-off. Both are journalled, so
++ * neither can happen invisibly.
++ */
++export function useSettleCashCommission() {
++  const queryClient = useQueryClient();
++  return useMutation({
++    mutationFn: (input: {
++      riderId: string;
++      method: 'CASH' | 'BANK_TRANSFER' | 'ADJUSTMENT';
++      reference?: string;
++      deliveryIds?: string[];
++    }) =>
++      api.post<{ settledKobo: string; stillOwingKobo: string; formatted: { settled: string; stillOwing: string } }>(
++        `/admin/finance/cash-commissions/${input.riderId}/settle`,
++        { method: input.method, reference: input.reference, deliveryIds: input.deliveryIds },
++      ),
++    onSuccess: () => {
++      void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-commissions'] });
++    },
++  });
++}
+diff --git a/frontend/src/hooks/useRider.ts b/frontend/src/hooks/useRider.ts
+index e3a402c..696f359 100644
+--- a/frontend/src/hooks/useRider.ts
++++ b/frontend/src/hooks/useRider.ts
+@@ -101,6 +101,16 @@ export interface RiderJob {
+   reference: string;
+   status: string;
+   statusLabel: string;
++  /**
++   * Present on the completion response for a cash job: the commission the rider is
++   * now holding, and when it is due. Null/absent on prepaid jobs.
++   */
++  cashCommission?: {
++    amountKobo: string;
++    amountFormatted: string;
++    dueAt: string;
++    message: string;
++  } | null;
+   deliveryType: string;
+   pickup: { address: string; landmark: string | null; lat: number; lng: number };
+   destination: { address: string; landmark: string | null; lat: number; lng: number };
+@@ -297,4 +307,94 @@ function invalidateJob(queryClient: ReturnType<typeof useQueryClient>, id: strin
+   void queryClient.invalidateQueries({ queryKey: ['rider', 'jobs'] });
+   void queryClient.invalidateQueries({ queryKey: ['rider', 'profile'] });
+   void queryClient.invalidateQueries({ queryKey: ['rider', 'earnings'] });
++  // A cash job creates a commission debt — the badge on the overview must move.
++  void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
++}
++
++/* ───────────────────── cash-on-delivery commission ────────────────────── */
++
++export interface CashDebt {
++  id: string;
++  deliveryId: string;
++  reference: string;
++  amountKobo: string;
++  amountFormatted: string;
++  status: 'OUTSTANDING' | 'SETTLED';
++  collectedAt: string;
++  dueAt: string;
++  daysLate: number;
++  isOverdue: boolean;
++  settledAt: string | null;
++  method: 'EARNINGS_OFFSET' | 'BANK_TRANSFER' | 'CASH' | 'ADJUSTMENT' | null;
++  paymentReference: string | null;
++}
++
++export interface CashSummary {
++  outstandingKobo: string;
++  outstandingCount: number;
++  settledKobo: string;
++  settledCount: number;
++  nextDueAt: string | null;
++  overdueCount: number;
++  blocked: boolean;
++  blockedAt: string | null;
++  graceDays: number;
++  message: string;
++  offsettableKobo: string;
++  debts: CashDebt[];
++  formatted: { outstanding: string; settled: string; offsettable: string };
++}
++
++export interface CashSettlementResult {
++  settledKobo: string;
++  settledCount: number;
++  stillOwingKobo: string;
++  blocked: boolean;
++  unblocked: boolean;
++  formatted: { settled: string; stillOwing: string };
++}
++
++/**
++ * What the rider owes the company for cash jobs.
++ *
++ * Cached like every other rider read, and refetched on reconnect by the global
++ * query client — that is what makes this screen usable on a bad connection. The
++ * *actions* are deliberately not queued offline: a settlement the server never
++ * heard about must never look like a paid debt on his phone.
++ */
++export function useCashCommission() {
++  return useQuery({
++    queryKey: ['rider', 'cash'],
++    queryFn: () => api.get<CashSummary>('/rider/cash'),
++    // A paused rider needs this number to be right; it is also cheap.
++    refetchInterval: 60_000,
++  });
++}
++
++export function useSettleCashFromEarnings() {
++  const queryClient = useQueryClient();
++  return useMutation({
++    mutationFn: (deliveryIds?: string[]) =>
++      api.post<CashSettlementResult>('/rider/cash/settle-from-earnings', deliveryIds ? { deliveryIds } : {}),
++    onSuccess: () => {
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'earnings'] });
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'profile'] });
++      // Clearing the last debt lifts a pause, so the offers list can come back.
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'offers'] });
++    },
++  });
++}
++
++export function useDeclareCashPayment() {
++  const queryClient = useQueryClient();
++  return useMutation({
++    mutationFn: (input: { method: 'BANK_TRANSFER' | 'CASH'; reference?: string; deliveryIds?: string[] }) =>
++      api.post<CashSettlementResult>('/rider/cash/declare-payment', input),
++    onSuccess: () => {
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'profile'] });
++      void queryClient.invalidateQueries({ queryKey: ['rider', 'offers'] });
++    },
++  });
+ }
+diff --git a/frontend/src/pages/admin/FinancePage.tsx b/frontend/src/pages/admin/FinancePage.tsx
+index 67474e6..03a6acf 100644
+--- a/frontend/src/pages/admin/FinancePage.tsx
++++ b/frontend/src/pages/admin/FinancePage.tsx
+@@ -23,18 +23,22 @@ import {
+   useAdminRefunds,
+   useAdminWithdrawals,
+   useCreateRefund,
++  useCashCommissionTotals,
++  useCashCommissions,
+   useFinanceSummary,
+   usePayWithdrawal,
++  useSettleCashCommission,
+   useReconciliation,
+   useWithdrawalDecision,
+   type AdminPayment,
++  type CashCommissionRow,
+   type Reconciliation,
+   type RefundRecord,
+   type WithdrawalRecord,
+ } from '../../hooks/usePayments';
+ import { useApiError, useAuth } from '../../contexts/AuthContext';
+ 
+-type TabKey = 'overview' | 'reconciliation' | 'payments' | 'withdrawals' | 'refunds';
++type TabKey = 'overview' | 'reconciliation' | 'payments' | 'withdrawals' | 'refunds' | 'cash';
+ 
+ const dateTime = (value: string | null) => (value ? new Date(value).toLocaleString('en-NG', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
+ 
+@@ -67,6 +71,7 @@ export default function FinancePage() {
+     { value: 'payments' as const, label: 'Payments' },
+     { value: 'withdrawals' as const, label: 'Withdrawals' },
+     { value: 'refunds' as const, label: 'Refunds' },
++    { value: 'cash' as const, label: 'Cash owed' },
+   ];
+ 
+   return (
+@@ -97,6 +102,7 @@ export default function FinancePage() {
+           />
+         )}
+         {tab === 'refunds' && <RefundsTab />}
++        {tab === 'cash' && <CashTab canWrite={hasPermission('finance:refund:write')} />}
+       </div>
+     </PortalShell>
+   );
+@@ -195,6 +201,162 @@ function OverviewTab({
+   );
+ }
+ 
++/* ────────────────────────── cash owed by riders ─────────────────────────── */
++
++/**
++ * THE COMMISSION RIDERS ARE HOLDING
++ *
++ * On a cash-on-delivery job the rider collects the money, so the company's
++ * commission sits in his pocket until he pays it over. This is the queue of those
++ * debts: how much is out there, how much is late enough to have paused an account,
++ * and the reference a settlement is matched against.
++ *
++ * Staff can record a handover (CASH) or write a debt off (ADJUSTMENT); both post a
++ * journal entry, so nothing here moves money invisibly.
++ */
++function CashTab({ canWrite }: { canWrite: boolean }) {
++  const [status, setStatus] = useState<'OUTSTANDING' | 'SETTLED' | 'OVERDUE'>('OUTSTANDING');
++  const totals = useCashCommissionTotals(true);
++  const list = useCashCommissions(true, status);
++  const settle = useSettleCashCommission();
++  const { notify } = useToast();
++
++  const record = async (row: CashCommissionRow, method: 'CASH' | 'ADJUSTMENT') => {
++    try {
++      await settle.mutateAsync({ riderId: row.riderId, method, deliveryIds: [row.id] });
++      notify({
++        tone: 'success',
++        title: 'Commission recorded as settled',
++        description: `${row.amountFormatted} from ${row.riderName} (${row.reference}).`,
++      });
++    } catch (error) {
++      notify({
++        tone: 'error',
++        title: 'Could not record that',
++        description: useApiError(error) ?? 'Please try again.',
++      });
++    }
++  };
++
++  const columns: Column<CashCommissionRow>[] = [
++    {
++      key: 'rider',
++      header: 'Rider',
++      render: (row) => (
++        <div>
++          <p className="font-semibold text-ink-900">{row.riderName}</p>
++          <p className="font-mono text-xs text-ink-500">{row.riderCode}</p>
++        </div>
++      ),
++    },
++    {
++      key: 'delivery',
++      header: 'Cash job',
++      render: (row) => <span className="font-mono text-xs text-ink-700">{row.reference}</span>,
++      hideOnMobile: true,
++    },
++    {
++      key: 'amount',
++      header: 'Owed',
++      align: 'right',
++      render: (row) => <span className="font-semibold tabular-nums text-ink-900">{row.amountFormatted}</span>,
++    },
++    {
++      key: 'due',
++      header: 'Due',
++      render: (row) => (
++        <div className="flex flex-col gap-1">
++          <span className="text-xs text-ink-600">{new Date(row.dueAt).toLocaleDateString('en-NG')}</span>
++          {row.status === 'OUTSTANDING' && row.isOverdue && <Badge tone="danger">overdue</Badge>}
++          {row.status === 'SETTLED' && row.method && <Badge tone="success">{row.method.replace('_', ' ').toLowerCase()}</Badge>}
++        </div>
++      ),
++    },
++    {
++      key: 'account',
++      header: 'Account',
++      render: (row) =>
++        row.paused ? <Badge tone="danger">paused</Badge> : <Badge tone="neutral">active</Badge>,
++      hideOnMobile: true,
++    },
++    {
++      key: 'actions',
++      header: '',
++      align: 'right',
++      render: (row) =>
++        row.status === 'SETTLED' || !canWrite ? null : (
++          <div className="flex justify-end gap-2">
++            <Button size="sm" variant="secondary" onClick={() => void record(row, 'CASH')} isLoading={settle.isPending}>
++              Cash received
++            </Button>
++            <Button size="sm" variant="ghost" onClick={() => void record(row, 'ADJUSTMENT')}>
++              Write off
++            </Button>
++          </div>
++        ),
++    },
++  ];
++
++  const filter = (
++    <div className="flex flex-wrap gap-2">
++      {(['OUTSTANDING', 'OVERDUE', 'SETTLED'] as const).map((value) => (
++        <Button
++          key={value}
++          size="sm"
++          variant={status === value ? 'primary' : 'secondary'}
++          onClick={() => setStatus(value)}
++        >
++          {value === 'OUTSTANDING' ? 'Outstanding' : value === 'OVERDUE' ? 'Overdue' : 'Settled'}
++        </Button>
++      ))}
++    </div>
++  );
++
++  return (
++    <div className="space-y-5">
++      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
++        <StatCard
++          label="Commission held by riders"
++          value={totals.data?.formatted.outstanding ?? '—'}
++          hint={`${totals.data?.outstandingCount ?? 0} cash job${totals.data?.outstandingCount === 1 ? '' : 's'}`}
++        />
++        <StatCard
++          label="Overdue"
++          value={totals.data?.formatted.overdue ?? '—'}
++          hint={`${totals.data?.overdueCount ?? 0} past the ${totals.data?.graceDays ?? 7}-day window`}
++        />
++        <StatCard label="Paused accounts" value={String(totals.data?.pausedRiders ?? 0)} hint="paused automatically" />
++        <StatCard label="Recovered to date" value={totals.data?.formatted.settled ?? '—'} hint={`${totals.data?.settledCount ?? 0} settled`} />
++      </div>
++
++      <div className="flex flex-wrap items-center justify-between gap-3">
++        {filter}
++        {status === 'OVERDUE' && (
++          <p className="text-xs text-ink-500">
++            These riders cannot go online until they clear what they hold. Clearing it releases them automatically.
++          </p>
++        )}
++      </div>
++
++      {list.isError ? (
++        <ErrorState title="Could not load cash commissions" onRetry={() => void list.refetch()} />
++      ) : (
++        <DataTable
++          columns={columns}
++          rows={list.data?.items}
++          isLoading={list.isLoading}
++          emptyTitle={status === 'SETTLED' ? 'Nothing settled yet' : 'No cash commission outstanding'}
++          emptyDescription={
++            status === 'SETTLED'
++              ? 'Every settled debt will appear here with the method it was cleared by.'
++              : 'Every cash-on-delivery job creates a debt for the rider. None are open right now.'
++          }
++        />
++      )}
++    </div>
++  );
++}
++
+ function Row({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
+   return (
+     <div className="flex items-center justify-between gap-3">
+diff --git a/frontend/src/pages/rider/ActiveJobPage.tsx b/frontend/src/pages/rider/ActiveJobPage.tsx
+index 7ecc9ac..cd87abe 100644
+--- a/frontend/src/pages/rider/ActiveJobPage.tsx
++++ b/frontend/src/pages/rider/ActiveJobPage.tsx
+@@ -176,12 +176,26 @@ export default function ActiveJobPage() {
+           ? { otp }
+           : { proofPhotoKey: photo?.key, recipientNameEntered: recipientName };
+       const result = await complete.mutateAsync(payload);
++      setDeliverOpen(false);
++      /*
++       * A cash job ends differently from a prepaid one: the rider is now holding
++       * the company's commission, and he is going straight to the screen that says
++       * so. Sending him to "earnings" instead would be a polite lie.
++       */
++      if (result.cashCommission) {
++        notify({
++          tone: 'warning',
++          title: `You are holding ${result.cashCommission.amountFormatted} of company commission`,
++          description: `Cleared by ${new Date(result.cashCommission.dueAt).toLocaleDateString('en-NG', { day: 'numeric', month: 'short' })}. Open Cash owed to clear it.`,
++        });
++        navigate('/rider/cash');
++        return;
++      }
+       notify({
+         tone: 'success',
+         title: 'Delivery completed',
+         description: result.earning ? `You earned ${result.pay.netFormatted}.` : 'The customer has been notified.',
+       });
+-      setDeliverOpen(false);
+       navigate('/rider/earnings');
+     } catch (error) {
+       notify({ tone: 'error', title: 'Could not complete the delivery', description: useApiError(error) ?? 'Check the code and try again.' });
+diff --git a/frontend/src/pages/rider/CashOwedPage.tsx b/frontend/src/pages/rider/CashOwedPage.tsx
+new file mode 100644
+index 0000000..97b59d9
+--- /dev/null
++++ b/frontend/src/pages/rider/CashOwedPage.tsx
+@@ -0,0 +1,254 @@
++import { useState } from 'react';
++import { Link } from 'react-router-dom';
++import { PortalShell } from '../../layouts/PortalShell';
++import {
++  Alert,
++  Badge,
++  Button,
++  Card,
++  CardBody,
++  CardHeader,
++  EmptyState,
++  ErrorState,
++  Input,
++  Spinner,
++  StatCard,
++  useToast,
++} from '../../components/ui';
++import { useApiError } from '../../contexts/AuthContext';
++import { RIDER_NAV } from './nav';
++import { useCashCommission, useDeclareCashPayment, useSettleCashFromEarnings } from '../../hooks/useRider';
++
++const dateOf = (value: string | null) =>
++  value ? new Date(value).toLocaleDateString('en-NG', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
++
++/**
++ * CASH OWED
++ *
++ * On a cash-on-delivery job the rider keeps the notes he collected and pays
++ * himself out of them, so the company's commission ends up in his pocket. This
++ * screen is the bill for it: what he is holding, which job it came from, when it
++ * is due, and two ways to clear it that do not involve phoning the office.
++ *
++ * Two rules the screen is built around:
++ *
++ *   1. The number is never hidden and never absorbed. If he owes ₦500 it says
++ *      ₦500 — not "adjusted earnings".
++ *   2. The pause is not a punishment he has to appeal. Clearing the debt clears
++ *      the pause, by itself, within a minute.
++ */
++export default function CashOwedPage() {
++  const cash = useCashCommission();
++  const settle = useSettleCashFromEarnings();
++  const declare = useDeclareCashPayment();
++  const { notify } = useToast();
++
++  const [reference, setReference] = useState('');
++  const [showTransfer, setShowTransfer] = useState(false);
++
++  const data = cash.data;
++  const outstanding = data ? BigInt(data.outstandingKobo) : 0n;
++
++  const clearFromEarnings = async () => {
++    try {
++      const result = await settle.mutateAsync(undefined);
++      notify({
++        tone: 'success',
++        title: result.stillOwingKobo === '0' ? 'Commission cleared' : 'Part of it is cleared',
++        description:
++          result.stillOwingKobo === '0'
++            ? 'You owe the company nothing now.' +
++              (result.unblocked ? ' Your account is active again — go online when you are ready.' : '')
++            : `You still owe ${result.formatted.stillOwing}.`,
++      });
++    } catch (error) {
++      notify({
++        tone: 'error',
++        title: 'Could not clear it from your balance',
++        description: useApiError(error) ?? 'Please try again.',
++      });
++    }
++  };
++
++  const declareTransfer = async () => {
++    try {
++      const result = await declare.mutateAsync({ method: 'BANK_TRANSFER', reference: reference.trim() });
++      setShowTransfer(false);
++      setReference('');
++      notify({
++        tone: 'success',
++        title: 'Payment recorded',
++        description:
++          result.unblocked
++            ? 'Your account is active again. Our finance team will match the transfer to your reference.'
++            : `Recorded ${result.formatted.settled}. You still owe ${result.formatted.stillOwing}.`,
++      });
++    } catch (error) {
++      notify({
++        tone: 'error',
++        title: 'Could not record that payment',
++        description: useApiError(error) ?? 'Please try again.',
++      });
++    }
++  };
++
++  if (cash.isLoading) {
++    return (
++      <PortalShell portal="Rider" nav={RIDER_NAV}>
++        <div className="flex justify-center py-20">
++          <Spinner />
++        </div>
++      </PortalShell>
++    );
++  }
++
++  if (cash.isError || !data) {
++    return (
++      <PortalShell portal="Rider" nav={RIDER_NAV}>
++        <ErrorState title="We could not load your cash commission" onRetry={() => void cash.refetch()} />
++      </PortalShell>
++    );
++  }
++
++  const canOffset = BigInt(data.offsettableKobo) >= outstanding && outstanding > 0n;
++
++  return (
++    <PortalShell portal="Rider" nav={RIDER_NAV}>
++      <div className="mx-auto max-w-4xl space-y-5">
++        <div>
++          <h1 className="text-xl font-bold tracking-tight text-ink-900">Cash commission</h1>
++          <p className="mt-1 text-sm text-ink-500">
++            On cash-on-delivery jobs you collect the money at the door. Our commission on those
++            jobs stays in your hand until you pay it over — this is the running total.
++          </p>
++        </div>
++
++        {data.blocked && (
++          <Alert tone="danger" title="Your account is paused">
++            {data.message}
++          </Alert>
++        )}
++        {!data.blocked && data.overdueCount > 0 && (
++          <Alert tone="warning" title="This is overdue">
++            {data.message} Your account will be paused automatically if it stays unpaid.
++          </Alert>
++        )}
++
++        <div className="grid gap-3 sm:grid-cols-3">
++          <StatCard label="You owe" value={data.formatted.outstanding} />
++          <StatCard
++            label="Next due"
++            value={data.nextDueAt ? dateOf(data.nextDueAt) : '—'}
++            delta={outstanding > 0n ? `pay within ${data.graceDays} days` : undefined}
++          />
++          <StatCard label="Cleared to date" value={data.formatted.settled} />
++        </div>
++
++        <Card>
++          <CardHeader
++            title="How to clear it"
++            subtitle="Either way, your account comes back on its own the moment it is settled."
++          />
++          <CardBody className="space-y-4">
++            <div className="rounded-xl border border-ink-200 p-4">
++              <div className="flex flex-wrap items-center justify-between gap-3">
++                <div>
++                  <p className="text-sm font-semibold text-ink-900">Take it from my earnings</p>
++                  <p className="mt-0.5 text-[13px] text-ink-500">
++                    You have {data.formatted.offsettable} available with us. We net the two off — no
++                    transfer needed.
++                  </p>
++                </div>
++                <Button
++                  onClick={() => void clearFromEarnings()}
++                  isLoading={settle.isPending}
++                  disabled={!canOffset}
++                >
++                  Clear {data.formatted.outstanding}
++                </Button>
++              </div>
++              {!canOffset && outstanding > 0n && (
++                <p className="mt-2 text-[12px] text-ink-500">
++                  Your available balance is not enough to cover it. Pay by transfer below.
++                </p>
++              )}
++            </div>
++
++            <div className="rounded-xl border border-ink-200 p-4">
++              <div className="flex flex-wrap items-center justify-between gap-3">
++                <div>
++                  <p className="text-sm font-semibold text-ink-900">I have sent a transfer</p>
++                  <p className="mt-0.5 text-[13px] text-ink-500">
++                    Pay to Traders Welfare Logistics and enter the reference your bank gave you.
++                  </p>
++                </div>
++                <Button variant="secondary" onClick={() => setShowTransfer((open) => !open)}>
++                  {showTransfer ? 'Cancel' : 'Enter reference'}
++                </Button>
++              </div>
++              {showTransfer && (
++                <div className="mt-3 space-y-3">
++                  <Input
++                    label="Transfer reference"
++                    placeholder="e.g. GTB-20261130-8842"
++                    value={reference}
++                    onChange={(event) => setReference(event.target.value)}
++                    hint="The session ID or narration on your bank receipt. Finance uses it to match the money."
++                  />
++                  <Button
++                    onClick={() => void declareTransfer()}
++                    isLoading={declare.isPending}
++                    disabled={reference.trim().length < 3}
++                    fullWidth
++                  >
++                    Record that I have paid
++                  </Button>
++                </div>
++              )}
++            </div>
++          </CardBody>
++        </Card>
++
++        <Card>
++          <CardHeader title="Cash jobs" subtitle="One line per cash delivery, oldest first." />
++          {data.debts.length === 0 ? (
++            <CardBody>
++              <EmptyState
++                title="Nothing outstanding"
++                description="You have not collected cash on any delivery, or you have cleared every job."
++              />
++            </CardBody>
++          ) : (
++            <div className="divide-y divide-ink-100">
++              {data.debts.map((debt) => (
++                <div key={debt.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
++                  <div>
++                    <p className="text-sm font-semibold text-ink-900">{debt.reference}</p>
++                    <p className="mt-0.5 text-[12px] text-ink-500">
++                      Collected {dateOf(debt.collectedAt)} · due {dateOf(debt.dueAt)}
++                      {debt.status === 'SETTLED' && debt.settledAt ? ` · cleared ${dateOf(debt.settledAt)}` : ''}
++                    </p>
++                  </div>
++                  <div className="flex items-center gap-3">
++                    <span className="text-sm font-semibold text-ink-900">{debt.amountFormatted}</span>
++                    {debt.status === 'OUTSTANDING' ? (
++                      <Badge tone={debt.isOverdue ? 'danger' : 'warning'}>
++                        {debt.isOverdue ? `${debt.daysLate} day${debt.daysLate === 1 ? '' : 's'} late` : 'Due'}
++                      </Badge>
++                    ) : (
++                      <Badge tone="success">Cleared</Badge>
++                    )}
++                  </div>
++                </div>
++              ))}
++            </div>
++          )}
++        </Card>
++
++        <p className="text-center text-[12px] text-ink-400">
++          Questions about a cash job? <Link className="underline" to="/rider/settings">Contact support</Link>
++        </p>
++      </div>
++    </PortalShell>
++  );
++}
+diff --git a/frontend/src/pages/rider/RiderHome.tsx b/frontend/src/pages/rider/RiderHome.tsx
+index 7c03196..ad26275 100644
+--- a/frontend/src/pages/rider/RiderHome.tsx
++++ b/frontend/src/pages/rider/RiderHome.tsx
+@@ -17,7 +17,7 @@ import {
+ } from '../../components/ui';
+ import { useAuth, useApiError } from '../../contexts/AuthContext';
+ import { RIDER_NAV } from './nav';
+-import { useActiveJob, useOffers, useRiderProfile, useSetAvailability } from '../../hooks/useRider';
++import { useActiveJob, useCashCommission, useOffers, useRiderProfile, useSetAvailability } from '../../hooks/useRider';
+ import { LocationReporter } from '../../components/LocationReporter';
+ import { useUnreadMessages } from '../../hooks/useChat';
+ 
+@@ -35,6 +35,11 @@ export default function RiderHome() {
+   // Offers are only meaningful while online, and polling them costs a request.
+   const offers = useOffers(online);
+   const activeJob = useActiveJob();
++  // What he is holding for the company on cash jobs. Shown here, not buried, so a
++  // pause never arrives as a surprise.
++  const cash = useCashCommission();
++  const cashOwed = cash.data ? BigInt(cash.data.outstandingKobo) : 0n;
++  const cashBlocked = cash.data?.blocked ?? false;
+   const offerCount = offers.data?.length ?? 0;
+   const unread = useUnreadMessages();
+   const unreadOnJob = activeJob.data ? (unread.byDelivery.get(activeJob.data.id) ?? 0) : 0;
+@@ -104,6 +109,20 @@ export default function RiderHome() {
+           />
+         </div>
+ 
++        {cashBlocked && cash.data && (
++          <Alert
++            tone="danger"
++            title="Your account is paused — cash commission unpaid"
++            action={
++              <Link to="/rider/cash">
++                <Button size="sm">Clear it</Button>
++              </Link>
++            }
++          >
++            {cash.data.message}
++          </Alert>
++        )}
++
+         {/* Availability — the single most important control on this screen. */}
+         <Card>
+           <CardBody className="flex flex-wrap items-center justify-between gap-4">
+@@ -205,6 +224,26 @@ export default function RiderHome() {
+           </Alert>
+         )}
+ 
++        {cashOwed > 0n && cash.data && !cashBlocked && (
++          <Card>
++            <CardBody className="flex flex-wrap items-center justify-between gap-3">
++              <div>
++                <p className="text-sm font-semibold text-ink-900">
++                  You are holding {cash.data.formatted.outstanding} of company commission
++                </p>
++                <p className="mt-0.5 text-xs text-ink-500">
++                  From {cash.data.outstandingCount} cash {cash.data.outstandingCount === 1 ? 'delivery' : 'deliveries'}
++                  {cash.data.nextDueAt ? ` · due ${new Date(cash.data.nextDueAt).toLocaleDateString('en-NG', { day: 'numeric', month: 'short' })}` : ''}
++                  {' '}· pay it to keep taking jobs.
++                </p>
++              </div>
++              <Link to="/rider/cash">
++                <Button variant="secondary" size="sm">Cash owed</Button>
++              </Link>
++            </CardBody>
++          </Card>
++        )}
++
+         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+           <StatCard label="Available to withdraw" value={earnings.formatted.withdrawable} hint="cleared earnings" />
+           <StatCard label="Pending clearance" value={earnings.formatted.pending} hint="released after 24 hours" />
+diff --git a/frontend/src/pages/rider/nav.ts b/frontend/src/pages/rider/nav.ts
+index 52f5ed5..d9c3bac 100644
+--- a/frontend/src/pages/rider/nav.ts
++++ b/frontend/src/pages/rider/nav.ts
+@@ -6,6 +6,7 @@ export const RIDER_NAV: NavItem[] = [
+   { to: '/rider/offers', label: 'Offers' },
+   { to: '/rider/active', label: 'Active job' },
+   { to: '/rider/earnings', label: 'Earnings' },
++  { to: '/rider/cash', label: 'Cash owed' },
+   { to: '/rider/documents', label: 'Documents' },
+   { to: '/rider/settings', label: 'Settings' },
+ ];
+-- 
+2.47.3
+

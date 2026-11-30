@@ -1,0 +1,55 @@
+From fb94b7ec07e6baf3b95c49cf61cc6d40afaab2d0 Mon Sep 17 00:00:00 2001
+From: TWL <dev@traderswelfarelogistics.online>
+Date: Mon, 30 Nov 2026 12:22:19 +0000
+Subject: [PATCH 2/3] fix(rider): the offset button should not look tappable
+ when his balance cannot cover it
+
+A disabled primary button in the brand colour reads as the thing to press. When
+his available balance is short, the transfer route is the only one that can work,
+so the button now says so and stops competing with it.
+---
+ dump.rdb                                  | Bin 0 -> 489 bytes
+ frontend/src/pages/rider/CashOwedPage.tsx |   5 ++++-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+ create mode 100644 dump.rdb
+
+diff --git a/dump.rdb b/dump.rdb
+new file mode 100644
+index 0000000000000000000000000000000000000000..21530ab427be2addd0ed512d65ba7a6de6321ad0
+GIT binary patch
+literal 489
+zcmZwDu}&O83<lu60v$w(py4GDi|nyycIGMyC`cKQQjgbOSl|S@+aNj=Mbx}Qo+9Om
+zr{FPCZ&1QWlw51+^Z(mlkB?4H0nm+G3)6mC-`Qd#9>9ScKfMp6AC{}baibmjxjkQ8
+ze!dzvzb{Sexy_&d`0Z-k%r{*vd1<TaU-fr7ef2Nr`@betRqZYEVAuV;A7<1AbX|-D
+zK8m=&LW&j@qXcaQSCiMBvzvG3OOe|=v=_5{ZHvKlrW~>*2Q?*=njMtD7NE|IfiuR&
+zQ7#*%KdwFmCy&gW8kG)R6QXI$;IUPT-eKm#p4Kr*=#wRbjsV3IM@T5D4p|vOVL#Wf
+zF0|q^kp@5{$7;$*poj^}3$(EP-P;c(H8d2t97&1LgX9nd2m^qyL$ku}*QGH*2&qYo
+bor&`~x-R+DWHJ_JSWW(?-(McSO&`-6d)b(a
+
+literal 0
+HcmV?d00001
+
+diff --git a/frontend/src/pages/rider/CashOwedPage.tsx b/frontend/src/pages/rider/CashOwedPage.tsx
+index 97b59d9..d222baf 100644
+--- a/frontend/src/pages/rider/CashOwedPage.tsx
++++ b/frontend/src/pages/rider/CashOwedPage.tsx
+@@ -159,12 +159,15 @@ export default function CashOwedPage() {
+                     transfer needed.
+                   </p>
+                 </div>
++                {/* A disabled primary button reads as "tap me". When the balance
++                    cannot cover it, the transfer route is the one to take. */}
+                 <Button
+                   onClick={() => void clearFromEarnings()}
+                   isLoading={settle.isPending}
+                   disabled={!canOffset}
++                  variant={canOffset ? 'primary' : 'secondary'}
+                 >
+-                  Clear {data.formatted.outstanding}
++                  {canOffset ? `Clear ${data.formatted.outstanding}` : 'Not enough yet'}
+                 </Button>
+               </div>
+               {!canOffset && outstanding > 0n && (
+-- 
+2.47.3
+

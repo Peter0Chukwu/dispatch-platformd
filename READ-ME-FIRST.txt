@@ -1,72 +1,180 @@
-Phone verification error — what it is, and how to fix it tonight
-===============================================================================
-A new Termii account comes with ONE sender ID: "N-Alert". Not TWL. And the DND route is
-not enabled on a trial. Between them, those two facts cause almost every "code error" on
-a fresh account.
+TRADERS WELFARE LOGISTICS — CASH COMMISSION, ROUND 2
+Read this first. It is written to be read once, top to bottom.
 
-SO, FIRST: CHECK YOUR TWO VALUES ON THE API SERVICE
--------------------------------------------------------------------------------
-  SMS_MODE=TERMII
-  TERMII_API_KEY=<your key>
-  TERMII_SENDER_ID=N-Alert      <-- exact case, the trial name
-  TERMII_CHANNEL=generic        <-- dnd is not active on a trial
+====================================================================
+1. WHAT YOU ASKED FOR, AND WHAT I DID
+====================================================================
 
-Restart the API. Then admin -> Settings -> Messaging -> Send test SMS to your own phone.
-If SMS arrives from "N-Alert", the pipe works and the rest is approval paperwork.
+You said three things. Here is each one, and what is now true in the code.
 
-If you had TERMII_SENDER_ID=TWL, the send failed with:
+(a) "The commission is 5 percent, and it is separate from the commission they
+    are to pay Paystack."
 
-  {"code":"400","message":"Sender Id not found"}
+    Done.
+      · The rate is 5% everywhere it is set: the env default, the example env,
+        and the seeded pricing rule. A rider's own rate, if you have ever set
+        one by hand, still wins — that is deliberate.
+      · The two things are now written down as different things in three
+        places: this notes file, documentation/CASH-COMMISSION.md (§0), and the
+        admin Finance screen, which shows "Commission kept" (ours, 5%) and
+        "Gateway fees" (Paystack's) as two separate lines with a sentence
+        underneath saying they are separate.
+      · On a CASH job there is no gateway fee at all — no gateway was used.
+        The rider owes us 5% and nothing else. That is now impossible to read
+        the other way.
 
-Termii answers 200 with that inside the body, which is why nothing on screen explained
-itself. That is fixed in this release — see below.
+    Proof on screen: /home/user/paused-offers.png. The job is ₦2,140.50, the
+    rider earns ₦2,033.50, and the line reads "Commission 5%".
 
-WHEN THAT DOES NOT FIX IT
--------------------------------------------------------------------------------
-The API log now holds the exact sentence for every refused send:
+(b) "Pause the whole account after the grace period — but he can still sign in.
+    When an order alert comes and he tries to accept, send him to the cash page
+    with a banner: pay before you can accept further dispatch requests."
 
-  ERROR [Messaging] Termii returned an error for an SMS: {"code":"400","message":"..."}
+    Done, and this is the part I changed most.
 
-and the table in documentation/SMS-SETUP.md maps each message to the fix:
+    Before: a paused rider was knocked offline and quietly removed from
+    dispatch, so he simply saw nothing and had no idea why.
+    Now:
 
-  Sender Id not found            -> TERMII_SENDER_ID=N-Alert until yours is approved
-  Invalid API key/Unauthorized   -> re-copy the key (a trailing space is the usual cause)
-  Insufficient balance           -> top up; free credit is small
-  invalid channel / not allowed  -> TERMII_CHANNEL=generic on a trial
-  nothing at all arrives         -> generic route to a DND number; test to a non-DND phone
+      · He can sign in.              (unchanged — always allowed)
+      · He can go online.            (NEW — the toggle used to refuse him)
+      · He still gets the alerts.    (NEW — offers used to be hidden from him)
+      · He is ranked last.           (NEW — no rider who can work is behind him,
+                                      so he never costs a customer a rider)
+      · He taps Accept →            403, with the exact amount: "Pay ₦796.50 of
+                                    outstanding cash commission to accept jobs."
+      · The app then moves him to Cash owed, with a banner: "That job was not
+        accepted. You tapped accept, but the company's commission on your cash
+        deliveries is still unpaid. Pay it and the next offer is yours to take."
+      · He pays, and the very next offer is his. No staff, no waiting, no sweep.
 
-WHAT THIS RELEASE CHANGES
--------------------------------------------------------------------------------
-The verification page used to say "We could not send the code just now. Check the number
-and try again in a minute." Useless if the number was fine and the sender ID was not.
+    The inbox screenshot /home/user/paused-offers.png shows the warning banner
+    above a real live offer. /home/user/paused-redirect.png shows what happens
+    the moment he taps Accept on it: he lands on Cash owed, toast and banner
+    telling him the job was not taken, ₦796.50 at the top, and the two unpaid
+    jobs (₦331.00 and ₦465.50) listed underneath. That is the real app on this
+    machine, not a mock-up.
 
-Now it shows the provider's own words, under the apology:
+    Why offers still arrive: hiding the work removes the reason to pay. Seeing
+    the job, tapping it, and being stopped is the incentive. Missing one or two
+    opportunities is the point you asked for.
 
-  Server said: Sender Id not found
+      · A rider already carrying a parcel keeps it and finishes it. A debt is
+        not a reason to strand a customer.
+      · Cash jobs keep everything you asked for before: the debt on his screen,
+        the button that takes it out of his earnings, the deadline, the
+        automatic pause, the automatic release.
+      · Nothing is ever deducted silently. He has to see it and act.
 
-and the "Resend code" button does the same instead of a generic line. The provider's
-message was always being captured on the server; it just never reached the browser.
+(c) "Do I have to run the new database migrations by hand?"
 
-While writing this I patched the email path by mistake — the two blocks look identical —
-and the test caught it. That is the reason the phone path now has its own assertion.
+    Yes — on your server, once, by hand. They do NOT run themselves when the
+    API starts. I checked the deploy file rather than guessing:
 
-HOW TO APPLY
--------------------------------------------------------------------------------
-  git fetch && git checkout 13b97a1        (or: git apply sms-reason.patch)
-  Redeploy BOTH services (the web bundle changed).
+      · deploy/Dockerfile.api ends with `node dist/main.js`. Its own comment
+        says migrations are applied by a separate step, not by this image.
+      · docker-compose.yml has a one-shot `migrate` service for exactly this.
 
-AGAIN, IN THE RIGHT ORDER
--------------------------------------------------------------------------------
-  1. set TERMII_SENDER_ID=N-Alert and TERMII_CHANNEL=generic, restart
-  2. admin -> Settings -> Messaging -> send a test SMS to your phone
-  3. if it arrives: apply for your own sender ID (days) and email support for the
-     DND/transactional route in the same week (weeks — the networks approve it, not
-     Termii). You do not want to be waiting on that at launch.
-  4. when both are approved: TERMII_SENDER_ID=TWL, TERMII_CHANNEL=dnd, and re-test —
-     including to a phone you know is on DND
+    So, on the VPS:
 
-Until step 4 the codes go out on the generic route. They reach most numbers, and phone
-confirmation is optional, so nothing is blocked while you wait.
+        docker compose up -d migrate     # applies them, prints, exits
+        docker compose up -d api         # then the API
 
-CHECKED HERE
-  typecheck clean · 19 test files, 151 tests passing (1 new) · production build completed
+    On Northflank (which is what traderswelfarelogistics.online runs on today)
+    there is no compose file and no deploy job in the repo, so run it as a
+    one-off job against the same database:
+
+        cd backend && npx prisma migrate deploy
+
+    and set DEFAULT_COMMISSION_PCT=5 in the environment at the same time.
+    Re-running it is safe: applied migrations are skipped by name.
+
+    IF THE DATABASE IS SUPABASE — you turned the Supabase app on, so this may
+    matter to you:
+      · run it against the direct connection (port 5432) or the session pooler
+        (port 5432), with ?sslmode=require;
+      · do NOT use the transaction pooler on 6543 for migrations — Prisma needs
+        a real session for DDL;
+      · Supabase has no "migrate on deploy". Either run the command yourself, or
+        paste the four migration.sql files into the SQL editor in name order —
+        and if you do the second, never also run `prisma migrate deploy`
+        afterwards, because the two keep books differently.
+
+====================================================================
+2. WHAT I VERIFIED, AND HOW
+====================================================================
+
+· Backend tests: 404 of 404 pass, 35 files, twice (normal, and one file at a
+  time the way CI does it). One of those tests is new and is exactly your
+  scenario: paused rider goes online fine, gets the offer, is refused at accept
+  with the amount, pays, and accepts the next offer two seconds later.
+· Frontend type-check and production build: clean.
+· Browser test e2e/cash-owed.spec.ts: passes.
+· The full alert → refused → paywall → payment journey, in a real browser, with
+  screenshots: see part 1(b).
+· Local demo database: the demo rider really is paused, owing ₦796.50 across two
+  real completed cash jobs. That is why the screenshots show those numbers.
+
+What I did NOT verify, so you are not misled:
+· Nothing here is deployed. traderswelfarelogistics.online is still running the
+  old build. The new code lives in the bundle and the zip, on this machine.
+· No test run has ever happened on a phone. The Capacitor rider app is the same
+  web code, so this flow should behave identically — but I have not seen it on a
+  handset.
+· I did not test against Paystack's live API (it needs your keys and it costs
+  money). The fee separation is a bookkeeping and labelling change; the money
+  path is unchanged.
+
+====================================================================
+3. WHAT YOU HAVE IN THE ZIP, AND THE MISTAKE I MADE IN IT
+====================================================================
+
+/home/user/twl-cash-commission.zip
+
+You said you extracted the last zip but have not committed it. That is the right
+moment to say this clearly, because the zip has two ways to apply the same code
+and mixing them breaks both:
+
+  · THREE PATCH FILES (0001…, 0002…, 0003…) — apply them in order, from the
+    repository root:
+        git am 0001*.patch 0002*.patch 0003*.patch
+    (or simply `git am *.patch`). They carry the correct file paths, including
+    backend/prisma/migrations/<name>/migration.sql.
+  · THE PLAIN FILES — copied over the tree by hand.
+
+  Pick ONE. Do not do both: the patches were generated from the same files, so
+  applying either on top of the other conflicts.
+
+  And use the patches if you can. In the previous zip I also dropped loose
+  copies of the migration folders at the top level. Those are in the wrong
+  place: Prisma only reads backend/prisma/migrations/<name>/migration.sql, so
+  committing the loose copies would silently do nothing and the app would then
+  fail at runtime on missing columns. This zip has no loose copies at all —
+  patches only. I re-checked by cloning the bundle fresh, checking out the
+  commit your copy is on, and applying all three patches: clean, and all four
+  migration folders land in the right place.
+
+  If you have already extracted the loose copies: delete them, and apply the
+  patches to a clean checkout instead.
+
+====================================================================
+4. THE TWO FILES THAT MATTER IF YOU READ NOTHING ELSE
+====================================================================
+
+· documentation/CASH-COMMISSION.md — the design: the 5% rule and why it is not
+  Paystack's fee (§0), the money model, the rider's screens, the pause in full
+  detail (§4), the office side, the settings, and how to apply the migrations
+  (§9).
+· deploy/Dockerfile.api — the proof that migrations are not automatic.
+
+====================================================================
+5. ONE THING I WOULD LIKE YOU TO DECIDE
+====================================================================
+
+The 7-day grace period is a setting (CASH_COMMISSION_GRACE_DAYS). It is 7 today
+because that is what you said. If you want riders to feel the pause sooner,
+2 or 3 days will do it — but change it before you announce the rule, not after,
+because each debt stores its own deadline and changing the setting later does
+not move deadlines riders are already racing.
+
+— end —
