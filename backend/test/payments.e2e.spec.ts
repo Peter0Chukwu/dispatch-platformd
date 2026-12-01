@@ -394,14 +394,26 @@ describe('Phase 7 — payments, wallet and ledger', () => {
   /* ─────────────────── 5. earnings, withdrawals, payout ─────────────────── */
 
   describe('rider earnings and withdrawals', () => {
-    /** Completes a delivery as a rider and returns what was accrued. */
-    const completeJob = async () => {
+    /**
+     * Completes a delivery as a rider and returns what was accrued.
+     *
+     * Defaults to a PREPAID job, because that is the only kind whose earnings can
+     * reach a withdrawal: on a cash job the rider already holds the money, so the
+     * earning is PAID_IN_CASH and never becomes withdrawable. Pass `prepaid: false`
+     * for the cash-on-delivery path.
+     */
+    const completeJob = async (options: { prepaid?: boolean } = {}) => {
+      const prepaid = options.prepaid ?? true;
       const rider = await createApprovedRider(prisma, passwords, app, { withDocuments: false });
       const customer = await registerAndActivateCustomer(app);
       const delivery = await book(customer.accessToken);
       await prisma.delivery.update({
         where: { id: delivery.id },
-        data: { riderId: rider.riderId, status: 'ARRIVED_AT_DESTINATION' },
+        data: {
+          riderId: rider.riderId,
+          status: 'ARRIVED_AT_DESTINATION',
+          ...(prepaid ? { paymentStatus: 'PAID' as const } : {}),
+        },
       });
 
       const otp = '123456';
@@ -417,11 +429,17 @@ describe('Phase 7 — payments, wallet and ledger', () => {
         .send({ otp })
         .expect(201);
 
-      return { rider, customer, delivery, earning: done.body.earning };
+      return {
+        rider,
+        customer,
+        delivery,
+        earning: done.body.earning,
+        cashCommission: done.body.cashCommission,
+      };
     };
 
     it('accrues the rider’s share as a liability and holds it', async () => {
-      const { rider, delivery, earning } = await completeJob();
+      const { rider, delivery, earning } = await completeJob({ prepaid: true });
 
       const stored = await prisma.riderEarning.findFirstOrThrow({ where: { deliveryId: delivery.id } });
       expect(stored.status).toBe('PENDING');
@@ -431,8 +449,6 @@ describe('Phase 7 — payments, wallet and ledger', () => {
       // The company owes the rider; it has not paid them yet.
       expect(await balanceOf('2100_RIDER_EARNINGS_PAYABLE')).toBe(stored.netKobo);
       expect(await balanceOf('5000_RIDER_COMMISSION_COST')).toBe(stored.netKobo);
-      // Cash-on-delivery: the delivery was not prepaid, so completion books revenue.
-      expect(await balanceOf('1000_CASH_CLEARING')).toBe(delivery.chargeKobo);
 
       const summary = await request(app.getHttpServer())
         .get('/api/v1/rider/earnings')
@@ -440,6 +456,48 @@ describe('Phase 7 — payments, wallet and ledger', () => {
         .expect(200);
       expect(summary.body.pendingKobo).toBe(stored.netKobo.toString());
       expect(summary.body.withdrawableKobo).toBe('0');
+      await expectBooksBalanced();
+    });
+
+    /*
+     * CASH-ON-DELIVERY IS ITS OWN CASE. The rider collected the notes at the door,
+     * so he has already been paid his share and he is holding the company's
+     * commission. Both halves have to be true at once or the platform either pays
+     * him twice or loses the commission.
+     */
+    it('keeps a cash job’s earnings out of the withdrawal queue and records the commission he owes', async () => {
+      const { rider, delivery, earning, cashCommission } = await completeJob({ prepaid: false });
+
+      const stored = await prisma.riderEarning.findFirstOrThrow({ where: { deliveryId: delivery.id } });
+      expect(stored.status).toBe('PAID_IN_CASH');
+      expect(earning.status).toBe('PAID_IN_CASH');
+      expect(earning.paidInCash).toBe(true);
+
+      // He owes us exactly the commission, with a deadline, and he is told so.
+      const debt = await prisma.riderCashCommission.findUniqueOrThrow({
+        where: { deliveryId: delivery.id },
+      });
+      expect(debt.amountKobo).toBe(stored.commissionKobo);
+      expect(debt.status).toBe('OUTSTANDING');
+      expect(debt.dueAt.getTime()).toBeGreaterThan(Date.now());
+      expect(cashCommission.amountKobo).toBe(debt.amountKobo.toString());
+
+      // The receivable is the commission — not the whole bill, which he kept.
+      expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(stored.commissionKobo);
+      // His share was settled by the cash in his hand: nothing is payable to him.
+      expect(await balanceOf('2100_RIDER_EARNINGS_PAYABLE')).toBe(0n);
+      // Cash the company never banked is not sitting in a cash account.
+      expect(await balanceOf('1000_CASH_CLEARING')).toBe(0n);
+
+      const summary = await request(app.getHttpServer())
+        .get('/api/v1/rider/earnings')
+        .set(as(rider.accessToken))
+        .expect(200);
+      expect(summary.body.pendingKobo).toBe('0');
+      expect(summary.body.availableKobo).toBe('0');
+      // He cannot withdraw money he is already holding.
+      expect(summary.body.withdrawableKobo).toBe('0');
+
       await expectBooksBalanced();
     });
 

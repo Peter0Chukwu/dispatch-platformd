@@ -10,6 +10,49 @@ configuration on the host, paperwork, and the ceremony of a first real delivery.
 
 ---
 
+## 0. Scorecard — 2026-11-26 (payments and SMS excluded, as asked)
+
+| Area | State | What is actually left |
+| --- | --- | --- |
+| The product itself | **100%** | Nothing. Book → bill → negotiate → auto-dispatch → accept → pickup → proof → delivered → paid, all built and covered by 150 tests |
+| Automated dispatch | **100%** | Nothing — and the search rings are now a setting (`DISPATCH_RADIUS_KM`) |
+| Money handling | **100% of the code** | Cash and bank transfers can now be recorded from the admin drawer, so trading does not wait for Paystack |
+| File storage | **100% of the code, 0% configured** | Create the bucket, set four values — `STORAGE-SUPABASE.md` |
+| Push notifications | **100% of the code, 0% configured** | Generate two keys, set three values — `PUSH-NOTIFICATIONS.md` |
+| Deployed to production | **0%** | Production is several commits behind: no push routes, no service worker, no "Record a payment", no `storage`/`voice` in the health block. One deploy and one migration fix this |
+| Backups | **Code: yearly. Reality: none** | Supabase Free takes none. The workflow exists; add `SUPABASE_DATABASE_URL` as a GitHub secret |
+| Security housekeeping | **One verified hole** | The demo admin login still works on the live site (see below) |
+| Legal | **Missing** | Terms and privacy page; NDPR statement for the ID documents you keep |
+| Operations | **Missing** | Uptime monitoring, error tracking, an on-call name |
+| Riders | **Business, not code** | Approve real riders, one real phone, one real road |
+
+**How close, in plain terms:** the code is finished; roughly forty minutes of clicking
+stands between here and a deployment that works, and about an evening of paperwork and
+housekeeping stands between the deployment and a business a stranger can safely use.
+The only external dependency left on the critical path is Paystack.
+
+### Verified during this assessment
+
+```
+POST /api/v1/auth/login  {"identifier":"admin@dispatch.test","password":"Admin@12345","audience":"ADMIN"}
+→ 201, accessToken: eyJhbGciOiJIUzI1NiIs…        ← a working ADMIN login, from the open internet
+GET  /api/v1/notifications/push/key                → 404  (this code is not deployed)
+GET  /sw.js                                        → 200 text/html (the app shell, not a worker)
+GET  /api/v1/health → payments DEVELOPMENT · maps GEOAPIFY · sms TERMII · email RESEND
+                      (no storage, no voice, no push — the deployed API predates them)
+```
+
+That first line is the most serious thing on this page. A published password for an
+account that can approve riders, move money and read every delivery is not a leftover
+demo, it is an open door. **Disable it in admin → Team before anything else.** The API
+now also audits for these accounts at boot and says so in the log, so it cannot quietly
+come back.
+
+The `sms: TERMII` value also means a Termii key is already in place — the SMS work is
+live, whatever the earlier plan said. Test it with the "Send test SMS" button.
+
+---
+
 ## 1. Where the build actually stands
 
 | Area | State | How it is known |

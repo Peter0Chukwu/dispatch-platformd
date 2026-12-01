@@ -117,7 +117,17 @@ export const envSchema = z.object({
     .default('true')
     .transform((value) => value === 'true'),
 
-  DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(20),
+  /**
+   * The company's cut of a delivery charge. 5% by agreement, as amended — and it is
+   * nothing to do with the payment gateway's fee, which is booked separately to
+   * `5100_GATEWAY_FEES` at the moment the provider confirms a payment.
+   */
+  DEFAULT_COMMISSION_PCT: z.coerce.number().min(0).max(100).default(5),
+  /**
+   * Days a rider may hold the company's cash commission before his account is
+   * paused automatically. 0 disables the automatic pause entirely.
+   */
+  CASH_COMMISSION_GRACE_DAYS: z.coerce.number().int().min(0).max(365).default(7),
   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(45),
   DISPATCH_MAX_ACTIVE_PER_RIDER: z.coerce.number().int().positive().default(2),
   /** How many riders receive the same offer at once. First to accept wins. */

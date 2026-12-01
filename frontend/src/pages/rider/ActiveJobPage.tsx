@@ -176,12 +176,26 @@ export default function ActiveJobPage() {
           ? { otp }
           : { proofPhotoKey: photo?.key, recipientNameEntered: recipientName };
       const result = await complete.mutateAsync(payload);
+      setDeliverOpen(false);
+      /*
+       * A cash job ends differently from a prepaid one: the rider is now holding
+       * the company's commission, and he is going straight to the screen that says
+       * so. Sending him to "earnings" instead would be a polite lie.
+       */
+      if (result.cashCommission) {
+        notify({
+          tone: 'warning',
+          title: `You are holding ${result.cashCommission.amountFormatted} of company commission`,
+          description: `Cleared by ${new Date(result.cashCommission.dueAt).toLocaleDateString('en-NG', { day: 'numeric', month: 'short' })}. Open Cash owed to clear it.`,
+        });
+        navigate('/rider/cash');
+        return;
+      }
       notify({
         tone: 'success',
         title: 'Delivery completed',
         description: result.earning ? `You earned ${result.pay.netFormatted}.` : 'The customer has been notified.',
       });
-      setDeliverOpen(false);
       navigate('/rider/earnings');
     } catch (error) {
       notify({ tone: 'error', title: 'Could not complete the delivery', description: useApiError(error) ?? 'Check the code and try again.' });

@@ -18,6 +18,7 @@ import { OfferCountdown } from '../../components/OfferCountdown';
 import { LIVE_EVENTS, useLiveEvent } from '../../lib/live';
 import { RIDER_NAV } from './nav';
 import { useApiError } from '../../contexts/AuthContext';
+import { ApiError } from '../../lib/api';
 import {
   useAcceptOffer,
   useCounterOffer,
@@ -40,6 +41,15 @@ export default function OffersPage() {
   // Which card has its "ask for more" box open, and what has been typed in it.
   const [askingId, setAskingId] = useState<string | null>(null);
   const [askAmount, setAskAmount] = useState('');
+
+  /**
+   * The cash-commission pause, as the profile reports it. A paused rider still sees
+   * offers — that is the incentive — so this banner is the thing that tells him why
+   * every accept is about to be refused, before he taps.
+   */
+  const cashPaused = profile.data?.cashCommission.paused ?? false;
+  const cashOwedKobo = profile.data?.cashCommission.owedKobo ?? '0';
+  const cashOwedText = `₦${(Number(cashOwedKobo) / 100).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   /**
    * Live offers. The push only carries enough to announce the job; the list itself
@@ -72,6 +82,21 @@ export default function OffersPage() {
       // Straight into the thread: the two of them can talk before either moves.
       navigate(`/rider/deliveries/${offer.delivery.id}/chat`);
     } catch (error) {
+      /*
+       * The pause, in the only place it bites. He tapped accept on a real job and
+       * cannot take it, so the app does not just print an error — it takes him to
+       * the page where he can pay, with the amount already in front of him. That
+       * detour is the incentive; a red toast would be easy to ignore.
+       */
+      if (error instanceof ApiError && error.code === 'CASH_COMMISSION_PAUSED') {
+        notify({
+          tone: 'warning',
+          title: 'Pay your cash commission to accept jobs',
+          description: error.userMessage,
+        });
+        navigate('/rider/cash?from=offer');
+        return;
+      }
       // Losing the race is expected behaviour, not a bug: another rider took it first.
       notify({ tone: 'error', title: 'Offer no longer available', description: useApiError(error) ?? 'It was taken by another rider or has expired.' });
       await offers.refetch();
@@ -172,6 +197,21 @@ export default function OffersPage() {
             Refresh
           </Button>
         </div>
+
+        {cashPaused && (
+          <Alert
+            tone="danger"
+            title={`Pay ${cashOwedText} to accept jobs`}
+            action={
+              <Link to="/rider/cash">
+                <Button size="sm">Pay now</Button>
+              </Link>
+            }
+          >
+            You are holding {cashOwedText} of company commission from a cash delivery. Offers will keep arriving,
+            but you cannot accept one until it is cleared — and another rider will take it.
+          </Alert>
+        )}
 
         {offers.isError && <ErrorState title="Could not load offers" onRetry={() => void offers.refetch()} />}
 

@@ -12,6 +12,8 @@ import { decideCorsOrigin } from './common/cors';
 import { MessagingService } from './messaging/messaging.service';
 import { StorageService } from './storage/storage.service';
 import { describeRadiusSchedule } from './common/radius';
+import { describeDemoAccounts } from './common/demo-accounts';
+import { PrismaService } from './infra/prisma/prisma.service';
 import { pageRedirectTarget } from './common/page-fallback';
 
 async function bootstrap(): Promise<void> {
@@ -145,6 +147,23 @@ async function bootstrap(): Promise<void> {
         'will be deleted by the next deploy unless that directory is a mounted volume.',
     );
   }
+  /**
+   * Demo logins are the cheapest way into an admin console, and the last thing anyone
+   * remembers to remove. Checked at every boot, harmless when there is nothing to say.
+   */
+  try {
+    const prisma = app.get(PrismaService);
+    const demoAccounts = await prisma.user.findMany({
+      where: { deletedAt: null, status: 'ACTIVE', email: { endsWith: '@dispatch.test' } },
+      select: { email: true, type: true },
+    });
+    const warning = describeDemoAccounts(demoAccounts, config.nodeEnv);
+    if (warning) logger.warn(warning);
+  } catch (error) {
+    // A failed audit must never stop the API from starting.
+    logger.debug(`Demo-account audit skipped: ${(error as Error).message}`);
+  }
+
   if (config.paymentsMode === 'DEVELOPMENT') {
     logger.warn('PAYMENTS ARE SIMULATED (PAYMENTS_MODE=DEVELOPMENT). No real money can move.');
   }

@@ -17,7 +17,7 @@ import {
 } from '../../components/ui';
 import { useAuth, useApiError } from '../../contexts/AuthContext';
 import { RIDER_NAV } from './nav';
-import { useActiveJob, useOffers, useRiderProfile, useSetAvailability } from '../../hooks/useRider';
+import { useActiveJob, useCashCommission, useOffers, useRiderProfile, useSetAvailability } from '../../hooks/useRider';
 import { LocationReporter } from '../../components/LocationReporter';
 import { useUnreadMessages } from '../../hooks/useChat';
 
@@ -35,6 +35,11 @@ export default function RiderHome() {
   // Offers are only meaningful while online, and polling them costs a request.
   const offers = useOffers(online);
   const activeJob = useActiveJob();
+  // What he is holding for the company on cash jobs. Shown here, not buried, so a
+  // pause never arrives as a surprise.
+  const cash = useCashCommission();
+  const cashOwed = cash.data ? BigInt(cash.data.outstandingKobo) : 0n;
+  const cashBlocked = cash.data?.blocked ?? false;
   const offerCount = offers.data?.length ?? 0;
   const unread = useUnreadMessages();
   const unreadOnJob = activeJob.data ? (unread.byDelivery.get(activeJob.data.id) ?? 0) : 0;
@@ -103,6 +108,21 @@ export default function RiderHome() {
             tone={approvalTone}
           />
         </div>
+
+        {cashBlocked && cash.data && (
+          <Alert
+            tone="danger"
+            title="You cannot accept jobs — cash commission unpaid"
+            action={
+              <Link to="/rider/cash">
+                <Button size="sm">Pay now</Button>
+              </Link>
+            }
+          >
+            {cash.data.message} Offers will still arrive on your phone; each one will be taken by another rider until
+            this is paid.
+          </Alert>
+        )}
 
         {/* Availability — the single most important control on this screen. */}
         <Card>
@@ -203,6 +223,26 @@ export default function RiderHome() {
               View offers
             </Link>
           </Alert>
+        )}
+
+        {cashOwed > 0n && cash.data && !cashBlocked && (
+          <Card>
+            <CardBody className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold text-ink-900">
+                  You are holding {cash.data.formatted.outstanding} of company commission
+                </p>
+                <p className="mt-0.5 text-xs text-ink-500">
+                  From {cash.data.outstandingCount} cash {cash.data.outstandingCount === 1 ? 'delivery' : 'deliveries'}
+                  {cash.data.nextDueAt ? ` · due ${new Date(cash.data.nextDueAt).toLocaleDateString('en-NG', { day: 'numeric', month: 'short' })}` : ''}
+                  {' '}· pay it to keep taking jobs.
+                </p>
+              </div>
+              <Link to="/rider/cash">
+                <Button variant="secondary" size="sm">Cash owed</Button>
+              </Link>
+            </CardBody>
+          </Card>
         )}
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">

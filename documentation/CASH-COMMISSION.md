@@ -8,6 +8,29 @@ account pauses and un-pauses itself.
 
 ---
 
+## 0. The rate, and the fee it is NOT
+
+**The commission is 5% of the delivery charge.** (`DEFAULT_COMMISSION_PCT=5`; a rider
+with his own `commissionRatePct` keeps that rate instead. An admin can also version a
+pricing rule, but the env var is what the dispatcher actually charges unless a rider
+carries an override.)
+
+**It is not the payment gateway's fee, and the two are never added together, netted
+off each other, or shown as one number.**
+
+| | Commission (5%) | Gateway fee |
+| --- | --- | --- |
+| Who takes it | us | Paystack / Flutterwave |
+| When | on every delivery, cash or prepaid | only on a payment that goes through a gateway |
+| Account | `5000_RIDER_COMMISSION_COST` (rider side) / revenue side | `5100_GATEWAY_FEES` |
+| On a cash job | the rider owes it to us — the debt in this document | **nothing** — no gateway was involved |
+| Where staff see it | Finance → "Commission kept" | Finance → "Gateway fees" |
+
+A cash-on-delivery job has a 5% commission debt and **no** gateway fee at all. A
+prepaid job has both lines in the books and neither is the other.
+
+---
+
 ## 1. The rule, in one paragraph
 
 Every cash job creates a **debt the rider owes the company**: one
@@ -76,34 +99,53 @@ AVAILABLE → PAID` through the withdrawal flow.
 Cash owed with a warning toast, instead of the usual "you earned ₦X" — because on a
 cash job he has already been paid, and telling him otherwise is a lie.
 
-**Overview.** A card shows the running total owed; if the pause has fired, a red banner
-says exactly what to pay to get back to work.
+**Overview.** A card shows the running total owed; once the pause has fired, a red
+banner says the amount and that offers will keep coming but cannot be accepted.
+
+**Offers.** A warning banner across the top, plus the accept refusal that walks him to
+Cash owed (see §4).
 
 ---
 
-## 4. The grace period and the pause
+## 4. The grace period and the account-wide pause
 
 `CashCommissionScheduler` runs the same way as the earnings sweep: once at boot, then
-every 60 seconds (`CASH_COMMISSION_SCHEDULER=off` disables it), and lazily on the read
-paths.
+every 60 seconds (`CASH_COMMISSION_SCHEDULER=off` disables it).
 
-* **Pause:** every rider with an `OUTSTANDING` debt past its `dueAt` is paused:
-  `riders.cashBlockedAt` is stamped and, if he was `ONLINE`, he is set `OFFLINE`.
-* A rider **mid-delivery keeps the job** — a customer's parcel in transit outranks
-  bookkeeping. He is blocked from new work instead.
-* **Blocked means blocked in three places:** `/rider/availability` refuses `ONLINE`
-  with `CASH_COMMISSION_PAUSED` and a sentence naming the amount; the dispatcher's
-  candidate query excludes `cashBlockedAt` riders; accepting an offer that was already
-  on his phone is refused too.
-* **Release:** settling the last debt clears `cashBlockedAt` in the same transaction
-  and logs it. Nothing else is required — he taps "Go online" and he is back.
+**What "paused" means: he cannot accept a job.** Nothing else. He can sign in, see his
+earnings and his documents, go online, browse, and — deliberately — he still receives
+offer alerts. The wall is at *accept*.
+
+| While paused | Result |
+| --- | --- |
+| Sign in | allowed |
+| Go online (`/rider/availability`) | **allowed** — the toggle is not a lie |
+| Receive an offer alert (push / SMS / on screen) | **allowed** — he sees the job he is losing |
+| Appear first in dispatch ranking | **no** — every rider who can work is ranked ahead of him |
+| Accept an offer | **refused**, `403 CASH_COMMISSION_PAUSED`, with the amount he must pay |
+| Finish a job already in his hands | allowed — a customer's parcel outranks the books |
+
+**The detour is the point.** When he taps accept and is refused, the rider app does not
+just print a red toast: it moves him to **Cash owed** (`/rider/cash?from=offer`) with the
+outstanding amount at the top and a banner — *"That job was not accepted. You tapped
+accept, but the company's commission on your cash deliveries is still unpaid. Pay it and
+the next offer is yours to take."* Missing one or two jobs is the incentive to pay;
+hiding the work from him would remove it.
+
+The offer screen carries the same warning before he taps, so a rider is never surprised:
+*"Pay ₦796.50 to accept jobs — offers will keep arriving, but you cannot accept one until
+it is cleared."*
+
+* **Pause:** every rider with an `OUTSTANDING` debt past its `dueAt` gets
+  `riders.cashBlockedAt` stamped, an audit row, and a push pointing at `/rider/cash`.
+  His `availability` is **not** changed — see the table above.
+* **Release:** settling the last debt clears `cashBlockedAt` in the same transaction and
+  logs it. The very next offer is his to take; no staff member and no sweep is involved.
 * `CASH_COMMISSION_GRACE_DAYS=0` switches the automatic pause off while keeping the
   debt, the screen and the manual tools.
 
-`dueAt` is stored per debt at the moment it is created, so changing the setting can
-never move a deadline a rider is already racing.
-
----
+`dueAt` is stored per debt at the moment it is created, so changing the setting can never
+move a deadline a rider is already racing.
 
 ## 5. Why a declared transfer credits "clearing" and not the bank
 
@@ -153,11 +195,11 @@ A rider cannot reach any of these; a support agent cannot wipe a debt.
 | --- | --- | --- |
 | `CASH_COMMISSION_GRACE_DAYS` | `7` | days before an unpaid debt pauses the account; `0` = never |
 | `CASH_COMMISSION_SCHEDULER` | on | `off` stops the automatic pause/release, keeps everything else |
-| `DEFAULT_COMMISSION_PCT` | `20` | the rate itself (a rider's own `commissionRatePct` wins) |
+| `DEFAULT_COMMISSION_PCT` | `5` | the commission rate (a rider's own `commissionRatePct` wins) |
 
-> The platform's seeded default is 20%; set `DEFAULT_COMMISSION_PCT=5` if 5% is the
-> agreed rate. The debt is always the commission actually applied to that job, so
-> changing the rate changes future debts only.
+The debt is always the commission actually applied to that job, so changing the rate
+changes future debts only. Changing it does **not** touch a rider's past debts, and it
+does not touch the gateway fee, which is whatever Paystack/Flutterwave charge.
 
 ---
 
@@ -166,9 +208,61 @@ A rider cannot reach any of these; a support agent cannot wipe a debt.
 `backend/test/cash-commission.e2e.spec.ts` (7 tests) covers: the debt and its amount;
 the receivable in the ledger; the offset path and the reduced withdrawable balance; the
 insufficient-balance refusal; the declared transfer landing in clearing rather than the
-bank; the automatic pause, the go-online refusal, idempotency, and the automatic
-release; no pause inside the grace window; and the finance totals.
+bank; the account-wide pause (still allowed to go online, **still receives the offer**,
+accept refused with the amount, idempotent sweep), the automatic release, and the next
+offer being accepted straight afterwards; no pause inside the grace window; and the
+finance totals.
 
 `backend/test/payments.e2e.spec.ts` and `backend/test/dispatch.e2e.spec.ts` assert the
 `PAID_IN_CASH` earning and the debt at completion. `e2e/cash-owed.spec.ts` checks the
 rider's screen in a real browser.
+
+---
+
+## 9. Applying this to a live database
+
+The four migrations ship in `backend/prisma/migrations/`:
+
+```
+20261130120000_earning_status_cash
+20261130120100_rider_cash_commission
+20261130120200_adjustment_system_recorder
+20261130130000_commission_default_five_percent
+```
+
+**Nothing runs them for you on the API container's boot.** `deploy/Dockerfile.api` ends
+in `node dist/main.js`; the comment in that file says so, and the migrations are applied
+by a separate one-shot compose service instead:
+
+```bash
+docker compose up -d migrate     # runs `prisma migrate deploy`, prints, exits 0
+docker compose up -d api         # only then start/replace the API
+```
+
+On a managed host (Northflank and the like) the equivalent is a one-off job or a
+release step in the same image:
+
+```bash
+cd backend && npx prisma migrate deploy
+```
+
+`prisma migrate deploy` is safe to re-run: already-applied migrations are skipped by
+name. It never drops data and never prompts.
+
+**If the database is Supabase** (you turned the Supabase app on), the statement above is
+unchanged in substance but the *connection* matters:
+
+* run the command with `DATABASE_URL` pointing at the **direct** connection
+  (`db.<ref>.supabase.co:5432`) if you have it, otherwise the **session pooler**
+  (`...pooler.supabase.com:5432`), and append `?sslmode=require`;
+* do **not** use the transaction pooler (`:6543`) for migrations — Prisma needs a
+  session for DDL and advisory locks;
+* there is no "apply on deploy" button in Supabase. Either run `prisma migrate deploy`
+  yourself (locally against the Supabase URL, or as a one-off job), or paste the four
+  `migration.sql` files into the Supabase SQL editor **in name order** — the second
+  option skips Prisma's `_prisma_migrations` bookkeeping, so pick one and stay with it.
+
+**Changing the rate on an existing database.** `DEFAULT_COMMISSION_PCT=5` is a code/env
+default, not a data change: it applies from the next process start, to jobs priced after
+it. Old debts keep the amount that was actually charged. If a rider carries an explicit
+`commissionRatePct`, that still wins — clear it, or set it to 5, in Admin → Riders.

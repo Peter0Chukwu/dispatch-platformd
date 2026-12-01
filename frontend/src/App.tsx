@@ -20,6 +20,7 @@ import RiderHome from "./pages/rider/RiderHome";
 import RiderOffersPage from "./pages/rider/OffersPage";
 import RiderActiveJobPage from "./pages/rider/ActiveJobPage";
 import RiderEarningsPage from "./pages/rider/EarningsPage";
+import RiderCashOwedPage from "./pages/rider/CashOwedPage";
 import RiderDocumentsPage from "./pages/rider/DocumentsPage";
 /**
  * The admin screens are loaded on demand: they pull in Recharts, which nobody
@@ -150,6 +151,8 @@ export default function App() {
           <Route path="active" element={<RiderActiveJobPage />} />
           <Route path="deliveries/:id/chat" element={<DeliveryChatPage portal="Rider" />} />
           <Route path="earnings" element={<RiderEarningsPage />} />
+          {/* The commission he is holding after a cash delivery, and the way out. */}
+          <Route path="cash" element={<RiderCashOwedPage />} />
           <Route path="documents" element={<RiderDocumentsPage />} />
           <Route path="settings" element={<SettingsPage portal="Rider" />} />
         </Route>

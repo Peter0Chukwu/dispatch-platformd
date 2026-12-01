@@ -6,6 +6,7 @@ export const RIDER_NAV: NavItem[] = [
   { to: '/rider/offers', label: 'Offers' },
   { to: '/rider/active', label: 'Active job' },
   { to: '/rider/earnings', label: 'Earnings' },
+  { to: '/rider/cash', label: 'Cash owed' },
   { to: '/rider/documents', label: 'Documents' },
   { to: '/rider/settings', label: 'Settings' },
 ];

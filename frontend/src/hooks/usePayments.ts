@@ -367,3 +367,80 @@ export function usePayWithdrawal() {
     onSuccess: () => invalidateMoney(queryClient),
   });
 }
+
+/* ─────────────────── cash-on-delivery commission ─────────────────── */
+
+export interface CashCommissionRow {
+  id: string;
+  riderId: string;
+  riderCode: string;
+  riderName: string;
+  riderPhone: string | null;
+  paused: boolean;
+  deliveryId: string;
+  reference: string;
+  amountKobo: string;
+  amountFormatted: string;
+  status: 'OUTSTANDING' | 'SETTLED';
+  dueAt: string;
+  isOverdue: boolean;
+  settledAt: string | null;
+  method: 'EARNINGS_OFFSET' | 'BANK_TRANSFER' | 'CASH' | 'ADJUSTMENT' | null;
+  paymentReference: string | null;
+}
+
+export interface CashCommissionTotals {
+  outstandingKobo: string;
+  outstandingCount: number;
+  overdueKobo: string;
+  overdueCount: number;
+  settledKobo: string;
+  settledCount: number;
+  pausedRiders: number;
+  graceDays: number;
+  formatted: { outstanding: string; overdue: string; settled: string };
+}
+
+/** Every cash job whose commission a rider has not paid over yet. */
+export function useCashCommissions(enabled: boolean, status: 'OUTSTANDING' | 'SETTLED' | 'OVERDUE' = 'OUTSTANDING', page = 1) {
+  return useQuery({
+    queryKey: ['admin', 'cash-commissions', status, page],
+    queryFn: () => api.get<{ items: CashCommissionRow[]; total: number; page: number; pageSize: number }>(
+      `/admin/finance/cash-commissions?status=${status}&page=${page}&pageSize=50`,
+    ),
+    enabled,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCashCommissionTotals(enabled: boolean) {
+  return useQuery({
+    queryKey: ['admin', 'cash-commissions', 'summary'],
+    queryFn: () => api.get<CashCommissionTotals>('/admin/finance/cash-commissions/summary'),
+    enabled,
+  });
+}
+
+/**
+ * Staff marking a debt settled. Method CASH means the rider physically handed the
+ * money to an agent; ADJUSTMENT is a deliberate write-off. Both are journalled, so
+ * neither can happen invisibly.
+ */
+export function useSettleCashCommission() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      riderId: string;
+      method: 'CASH' | 'BANK_TRANSFER' | 'ADJUSTMENT';
+      reference?: string;
+      deliveryIds?: string[];
+    }) =>
+      api.post<{ settledKobo: string; stillOwingKobo: string; formatted: { settled: string; stillOwing: string } }>(
+        `/admin/finance/cash-commissions/${input.riderId}/settle`,
+        { method: input.method, reference: input.reference, deliveryIds: input.deliveryIds },
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-commissions'] });
+    },
+  });
+}

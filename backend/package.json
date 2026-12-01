@@ -46,7 +46,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@nestjs/cli": "11.0.24",
+    "@nestjs/cli": "^12.0.15",
     "@nestjs/testing": "11.2.8",
     "@swc/core": "^1.16.21",
     "@types/cookie-parser": "1.4.7",
@@ -54,7 +54,7 @@
     "@types/node": "22.20.5",
     "@types/supertest": "6.0.3",
     "@types/web-push": "^3.6.4",
-    "prisma": "6.19.3",
+    "prisma": "^6.12.0",
     "socket.io-client": "^4.8.1",
     "supertest": "7.3.1",
     "tsx": "4.23.15",

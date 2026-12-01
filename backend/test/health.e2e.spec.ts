@@ -57,7 +57,8 @@ describe('GET /health (integration)', () => {
     ]);
     expect(roles).toBe(5);
     expect(permissions).toBeGreaterThanOrEqual(30);
-    expect(accounts).toBe(16);
+    // 17 since the rider cash-commission receivable (1100) joined the chart.
+    expect(accounts).toBe(17);
     expect(zones).toBeGreaterThanOrEqual(3);
     expect(pricing).toBeGreaterThanOrEqual(1);
   });

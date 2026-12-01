@@ -21,6 +21,9 @@ export type ErrorCode =
   | 'RIDER_BUSY'
   | 'RIDER_NOT_APPROVED'
   | 'RIDER_INACTIVE'
+  /** A rider is holding company cash commission past its due date. */
+  | 'CASH_COMMISSION_PAUSED'
+  | 'NOTHING_OWED'
   | 'EMAIL_ALREADY_EXISTS'
   | 'SELF_ACTION_FORBIDDEN'
   | 'LAST_SUPER_ADMIN'
@@ -74,8 +77,8 @@ export class AppError extends HttpException {
   static unauthorized(message = 'Authentication required') {
     return new AppError('UNAUTHORIZED', message, HttpStatus.UNAUTHORIZED);
   }
-  static forbidden(message = 'You do not have permission to perform this action') {
-    return new AppError('FORBIDDEN', message, HttpStatus.FORBIDDEN);
+  static forbidden(message = 'You do not have permission to perform this action', code: ErrorCode = 'FORBIDDEN') {
+    return new AppError(code, message, HttpStatus.FORBIDDEN);
   }
   static conflict(message: string, code: ErrorCode = 'CONFLICT') {
     return new AppError(code, message, HttpStatus.CONFLICT);

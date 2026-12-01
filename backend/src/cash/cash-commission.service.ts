@@ -505,9 +505,10 @@ export class CashCommissionService {
    * release anyone who no longer owes anything. Idempotent: safe to run every
    * minute, on every instance.
    *
-   * A rider mid-delivery is not yanked off the job — a customer's parcel in
-   * transit matters more than the bookkeeping. He is blocked from *new* work and
-   * paused the moment he tries to go back online.
+   * "Paused" here means one thing: he cannot ACCEPT a dispatch request. He can sign
+   * in, go online, browse, and — deliberately — he still receives offers, so the
+   * cost of not paying is visible rather than silent. A rider mid-delivery is never
+   * yanked off the job: a customer's parcel in transit outranks the bookkeeping.
    */
   async enforceGrace(now: Date = new Date()): Promise<{ paused: number; released: number }> {
     if (this.graceDays <= 0) return { paused: 0, released: 0 };
@@ -523,7 +524,7 @@ export class CashCommissionService {
     for (const riderId of overdueRiderIds) {
       const rider = await this.prisma.rider.findUnique({
         where: { id: riderId },
-        select: { id: true, cashBlockedAt: true, availability: true, userId: true },
+        select: { id: true, cashBlockedAt: true, userId: true },
       });
       if (!rider || rider.cashBlockedAt) continue;
 
@@ -532,9 +533,16 @@ export class CashCommissionService {
           where: { id: riderId },
           data: {
             cashBlockedAt: now,
-            // Only ONLINE riders are flipped offline; a rider already on a job
-            // keeps it and simply gets no new offers.
-            ...(rider.availability === 'ONLINE' ? { availability: 'OFFLINE' as const } : {}),
+            /*
+             * He is NOT taken offline, and he is NOT hidden from dispatch — both
+             * would hide the consequence along with the debt. He keeps going online,
+             * he keeps receiving offer alerts (ranked behind riders who can work),
+             * and the wall is at accept: the app sends him to Cash owed with the
+             * amount he must pay. Missing one or two jobs is the incentive.
+             *
+             * A rider already on a delivery keeps it and finishes it; a commission
+             * debt is not a reason to strand a customer's parcel.
+             */
           },
         });
         await tx.auditLog.create({
@@ -681,8 +689,8 @@ export class CashCommissionService {
   }
 
   /**
-   * Refusal text for anything that would put a blocked rider back to work.
-   * Returns null when the rider is fine.
+   * The sentence a paused rider sees when he tries to accept a job. Returns null
+   * when he owes nothing, so callers can use it as a gate.
    */
   async workBlockReason(riderId: string): Promise<string | null> {
     const rider = await this.prisma.rider.findUnique({
@@ -697,6 +705,6 @@ export class CashCommissionService {
     });
     if (!rider?.cashBlockedAt) return null;
     const owed = rider.cashCommissions.reduce((total, row) => total + row.amountKobo, 0n);
-    return `Your account is paused because you are holding ${formatNaira(owed)} of the company's cash commission. Clear it and you can go online immediately.`;
+    return `Pay ${formatNaira(owed)} of outstanding cash commission to accept dispatch requests. You are holding company money from a cash delivery.`;
   }
 }

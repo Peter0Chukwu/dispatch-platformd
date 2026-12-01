@@ -99,6 +99,6 @@ export const DEFAULT_PRICING = {
   sameDaySurchargeKobo: N('500'),
   waitingFeePerMinKobo: N('50'),
   additionalStopFeeKobo: N('400'),
-  defaultCommissionPct: 20,
+  defaultCommissionPct: 5,
   roundToKobo: 50,
 };

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../../layouts/PortalShell';
 import {
   Alert,
@@ -42,6 +42,9 @@ export default function CashOwedPage() {
   const settle = useSettleCashFromEarnings();
   const declare = useDeclareCashPayment();
   const { notify } = useToast();
+  const [searchParams] = useSearchParams();
+  /** He was sent here from an offer he tapped accept on — say so, plainly. */
+  const cameFromOffer = searchParams.get('from') === 'offer';
 
   const [reference, setReference] = useState('');
   const [showTransfer, setShowTransfer] = useState(false);
@@ -58,7 +61,7 @@ export default function CashOwedPage() {
         description:
           result.stillOwingKobo === '0'
             ? 'You owe the company nothing now.' +
-              (result.unblocked ? ' Your account is active again — go online when you are ready.' : '')
+              (result.unblocked ? ' You can accept dispatch requests again from your next offer.' : '')
             : `You still owe ${result.formatted.stillOwing}.`,
       });
     } catch (error) {
@@ -123,6 +126,12 @@ export default function CashOwedPage() {
           </p>
         </div>
 
+        {cameFromOffer && data.blocked && (
+          <Alert tone="warning" title="That job was not accepted">
+            You tapped accept, but the company’s commission on your cash deliveries is still unpaid. Pay it and the
+            next offer is yours to take.
+          </Alert>
+        )}
         {data.blocked && (
           <Alert tone="danger" title="Your account is paused">
             {data.message}

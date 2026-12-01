@@ -1,0 +1,13 @@
+-- The company's commission is 5% of the delivery charge, by agreement. It is a
+-- separate charge from the payment gateway's fee: that one is booked to
+-- 5100_GATEWAY_FEES when a provider confirms a payment, and is never netted out of
+-- the rider's share.
+--
+-- This only changes the DEFAULT for pricing rules created from now on. A rule that
+-- is already live keeps its own rate on purpose: changing a rate that customers are
+-- being charged today is a pricing decision, not a deploy. Update it in
+-- Admin → Pricing (which versions the rule), or:
+--
+--   UPDATE pricing_rules SET default_commission_pct = 5 WHERE is_active;
+--
+ALTER TABLE "pricing_rules" ALTER COLUMN "defaultCommissionPct" SET DEFAULT 5;

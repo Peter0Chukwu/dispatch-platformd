@@ -34,7 +34,7 @@ export async function resetUsers(prisma: PrismaService): Promise<void> {
     'ticket_messages', 'support_tickets', 'complaints', 'reviews', 'promo_redemptions',
     'delivery_proofs', 'delivery_status_history', 'delivery_assignments',
     'delivery_stops', 'delivery_items',
-    'rider_earnings', 'rider_adjustments', 'withdrawals',
+    'rider_cash_commissions', 'rider_earnings', 'rider_adjustments', 'withdrawals',
     'refunds', 'payments', 'payment_webhooks',
     'ledger_lines', 'journal_entries',
     'rider_locations', 'rider_documents', 'vehicles',

@@ -261,10 +261,9 @@ describe('cash-on-delivery commission', () => {
 
   /* ────────────────── 4. the automatic pause ────────────────── */
 
-  it('pauses the account when the debt is overdue, blocks work, and un-pauses itself on payment', async () => {
-    // Documents approved, so the only thing standing between him and going online
-    // is the debt — which is exactly what this test is about.
-    const { rider, debt } = await riderWithCashJob({ withDocuments: true });
+  it('pauses the account, lets him keep seeing offers, refuses every accept, and lifts the moment he pays', async () => {
+    // Documents approved, so the only thing standing between him and a job is the debt.
+    const { rider } = await riderWithCashJob({ withDocuments: true });
 
     // Two weeks later: still unpaid.
     const later = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
@@ -273,23 +272,41 @@ describe('cash-on-delivery commission', () => {
 
     const paused = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
     expect(paused.cashBlockedAt).not.toBeNull();
-    // Going online is refused, in words the rider can act on.
-    expect(paused.availability).not.toBe('ONLINE');
 
-    const goOnline = await request(app.getHttpServer())
+    // The pause is NOT a lockout: he can still go online, because the point is that
+    // he sees the work he is losing rather than a dead app.
+    await request(app.getHttpServer())
       .post('/api/v1/rider/availability')
       .set(as(rider.accessToken))
       .send({ availability: 'ONLINE' })
-      .expect(403);
-    expect(goOnline.body.error.code).toBe('CASH_COMMISSION_PAUSED');
-    expect(goOnline.body.error.message).toContain('commission');
+      .expect(201);
 
-    const summary = await request(app.getHttpServer())
-      .get('/api/v1/rider/cash')
+    // The offer arrives like any other…
+    const customer = await registerAndActivateCustomer(app);
+    await book(customer.accessToken);
+    const offers = await request(app.getHttpServer())
+      .get('/api/v1/rider/offers')
       .set(as(rider.accessToken))
       .expect(200);
-    expect(summary.body.blocked).toBe(true);
-    expect(summary.body.message).toContain('Paused');
+    expect(offers.body.length).toBeGreaterThanOrEqual(1);
+    const offer = offers.body[0] as { assignmentId: string };
+
+    // …and the wall is at accept, with a sentence naming the amount.
+    const refused = await request(app.getHttpServer())
+      .post(`/api/v1/rider/offers/${offer.assignmentId}/accept`)
+      .set(as(rider.accessToken))
+      .expect(403);
+    expect(refused.body.error.code).toBe('CASH_COMMISSION_PAUSED');
+    expect(refused.body.error.message).toMatch(/commission/i);
+    expect(refused.body.error.message).toMatch(/₦|NGN/);
+
+    // The dashboard agrees, so the app can warn him before he taps anything.
+    const profile = await request(app.getHttpServer())
+      .get('/api/v1/rider/profile')
+      .set(as(rider.accessToken))
+      .expect(200);
+    expect(profile.body.cashCommission.paused).toBe(true);
+    expect(BigInt(profile.body.cashCommission.owedKobo)).toBeGreaterThan(0n);
 
     // Once is enough: the sweep is idempotent and does not re-pause him.
     expect((await cash.enforceGrace(later)).paused).toBe(0);
@@ -305,11 +322,16 @@ describe('cash-on-delivery commission', () => {
     const released = await prisma.rider.findUniqueOrThrow({ where: { id: rider.riderId } });
     expect(released.cashBlockedAt).toBeNull();
 
-    // And he can go back to work immediately.
-    await request(app.getHttpServer())
-      .post('/api/v1/rider/availability')
+    // And the very next offer is his to take — no waiting for a sweep, no staff.
+    await book(customer.accessToken);
+    const fresh = await request(app.getHttpServer())
+      .get('/api/v1/rider/offers')
       .set(as(rider.accessToken))
-      .send({ availability: 'ONLINE' })
+      .expect(200);
+    const next = fresh.body.at(-1) as { assignmentId: string };
+    await request(app.getHttpServer())
+      .post(`/api/v1/rider/offers/${next.assignmentId}/accept`)
+      .set(as(rider.accessToken))
       .expect(201);
 
     const after = await request(app.getHttpServer())
@@ -321,7 +343,6 @@ describe('cash-on-delivery commission', () => {
     expect(after.body.blocked).toBe(false);
     expect(after.body.debts[0].paymentReference).toBe('UBA-77120');
     expect(await balanceOf('1100_RIDER_CASH_RECEIVABLE')).toBe(0n);
-    expect(debt.amountKobo).toBeGreaterThan(0n);
   });
 
   it('never pauses a rider inside the grace period', async () => {

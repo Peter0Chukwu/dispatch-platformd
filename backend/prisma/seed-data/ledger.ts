@@ -8,6 +8,7 @@ export const LEDGER_ACCOUNTS = [
   { code: '1010_PAYSTACK_CLEARING',        name: 'Paystack clearing account',        type: 'ASSET',     normalBalance: 'DEBIT'  },
   { code: '1020_FLUTTERWAVE_CLEARING',     name: 'Flutterwave clearing account',     type: 'ASSET',     normalBalance: 'DEBIT'  },
   { code: '1030_BANK_MAIN',                name: 'Main bank account',                type: 'ASSET',     normalBalance: 'DEBIT'  },
+  { code: '1100_RIDER_CASH_RECEIVABLE',    name: 'Rider cash receivable (COD)',      type: 'ASSET',     normalBalance: 'DEBIT'  },
   { code: '2000_CUSTOMER_WALLET_LIABILITY', name: 'Customer wallet liability',       type: 'LIABILITY', normalBalance: 'CREDIT' },
   { code: '2100_RIDER_EARNINGS_PAYABLE',   name: 'Rider earnings payable',           type: 'LIABILITY', normalBalance: 'CREDIT' },
   { code: '2200_WITHDRAWALS_PAYABLE',      name: 'Withdrawals in transit',           type: 'LIABILITY', normalBalance: 'CREDIT' },

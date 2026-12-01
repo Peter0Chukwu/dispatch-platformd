@@ -43,7 +43,19 @@ export class RidersService {
     });
     if (!rider) throw AppError.notFound('Rider');
 
-    const [earnings] = await Promise.all([this.earningsSummary(riderId)]);
+    /*
+     * The cash-commission state travels with the profile so every rider screen can
+     * warn him without another request. A paused rider is told the amount he must
+     * pay on the way in, not after an offer has already been rejected.
+     */
+    const [earnings, cashOwed] = await Promise.all([
+      this.earningsSummary(riderId),
+      this.prisma.riderCashCommission.aggregate({
+        where: { riderId, status: 'OUTSTANDING' },
+        _sum: { amountKobo: true },
+        _count: { _all: true },
+      }),
+    ]);
     const approvedTypes = new Set(
       rider.documents.filter((doc) => doc.status === 'APPROVED').map((doc) => doc.docType),
     );
@@ -82,6 +94,18 @@ export class RidersService {
         missingDocuments.length === 0 &&
         rider.user.status === 'ACTIVE',
       earnings,
+      /**
+       * Commission he is holding for the company after a cash delivery.
+       * `paused` is the account-wide pause: while it is true he can sign in, go
+       * online and receive offers, but every attempt to accept is refused until the
+       * debt is cleared.
+       */
+      cashCommission: {
+        paused: Boolean(rider.cashBlockedAt),
+        pausedAt: rider.cashBlockedAt,
+        owedKobo: (cashOwed._sum.amountKobo ?? 0n).toString(),
+        jobs: cashOwed._count._all,
+      },
     };
   }
 
@@ -122,6 +146,12 @@ export class RidersService {
     if (rider.user.status !== 'ACTIVE') {
       throw AppError.forbidden('Your account is not active. Contact support.');
     }
+    /*
+     * A rider who is paused over unpaid cash commission is NOT stopped here.
+     * Going online and seeing the offers he cannot take is the point: the pause is
+     * felt at accept (dispatch refuses, and the app walks him to the payment page).
+     * Blocking the toggle as well would just look like a broken app.
+     */
     const approved = new Set(
       rider.documents.filter((doc) => doc.status === 'APPROVED').map((doc) => doc.docType),
     );
@@ -258,7 +288,12 @@ export class RidersService {
         .filter((row) => statuses.includes(row.status))
         .reduce((total, row) => total + (row._sum[field] ?? 0n), 0n);
 
-    const earned = ['PENDING', 'AVAILABLE', 'PAID'];
+    /*
+     * PAID_IN_CASH belongs here even though that money is not withdrawable: these
+     * totals answer "what has this rider earned", and a cash job is earnings he
+     * has already been given. Leaving it out would understate his whole history.
+     */
+    const earned = ['PENDING', 'AVAILABLE', 'PAID', 'PAID_IN_CASH'];
     const pendingKobo = sumFor(['PENDING'], 'netKobo');
     const availableKobo = sumFor(['AVAILABLE'], 'netKobo');
     const adjustmentsKobo = adjustmentTotals._sum?.amountKobo ?? 0n;

@@ -147,6 +147,8 @@ export class AppConfig {
     return this.emailMode === 'RESEND' ? (this.resendApiKey ? 'RESEND' : 'RESEND_NO_KEY') : 'CONSOLE';
   }
   get commissionPercent() { return this.config.get('DEFAULT_COMMISSION_PCT', { infer: true }); }
+  /** Days before an unpaid cash commission pauses the rider (0 = never). */
+  get cashCommissionGraceDays(): number { return this.config.get('CASH_COMMISSION_GRACE_DAYS', { infer: true }); }
   get offerTimeoutSeconds() { return this.config.get('DISPATCH_OFFER_TIMEOUT_SECONDS', { infer: true }); }
   get maxActivePerRider() { return this.config.get('DISPATCH_MAX_ACTIVE_PER_RIDER', { infer: true }); }
   get offerBatchSize() { return this.config.get('DISPATCH_OFFER_BATCH_SIZE', { infer: true }); }

@@ -54,6 +54,12 @@ const RADIUS_SCHEDULE_KM = DEFAULT_RADIUS_SCHEDULE_KM;
  *      per (delivery, rider), so the engine edits the existing row instead of
  *      duplicating it, and each round skips the riders asked in the previous one.
  */
+/**
+ * Ranking penalty for a rider paused over unpaid cash commission. Larger than any
+ * plausible distance, so a paused rider is never chosen ahead of one who can work.
+ */
+const CASH_PENALTY_KM = 5_000;
+
 @Injectable()
 export class DispatchService {
   private readonly logger = new Logger(DispatchService.name);
@@ -341,12 +347,26 @@ export class DispatchService {
         branchId: delivery.branchId,
         approvalStatus: 'APPROVED',
         availability: 'ONLINE',
+        /*
+         * A rider holding unpaid commission is deliberately STILL a candidate.
+         *
+         * The whole point of the pause is that he feels it: the offer arrives, he
+         * taps accept, and he is sent to the page where he can pay. Hiding him from
+         * dispatch would hide the consequence, and a rider who never sees the work
+         * he is missing has no reason to clear the debt.
+         *
+         * What he must never do is take an offer slot away from a rider who can
+         * actually work, so `reachKm` is heavily penalised below and the batch fills
+         * with available riders first.
+         */
         user: { status: 'ACTIVE' },
         ...(excludeRiderIds.length > 0 ? { id: { notIn: excludeRiderIds } } : {}),
       },
       select: {
         id: true,
         serviceZoneId: true,
+        /** Paused for unpaid cash commission: offered work, refused at accept. */
+        cashBlockedAt: true,
         serviceZone: { select: { centerLat: true, centerLng: true } },
         user: { select: { phone: true } },
         locations: { orderBy: { recordedAt: 'desc' }, take: 1, select: { lat: true, lng: true, recordedAt: true } },
@@ -382,18 +402,27 @@ export class DispatchService {
         const distanceKm = from ? haversineKm(from, pickup) : Number.POSITIVE_INFINITY;
         const pingPenalty = hasFreshPing ? 0 : 25;
         const zonePenalty = delivery.serviceZoneId && rider.serviceZoneId !== delivery.serviceZoneId ? 3 : 0;
+        /*
+         * A paused rider is ranked behind every rider who can work, by more than the
+         * widest possible penalty, so he only ever sees an offer when nobody else is
+         * left to ask. He still sees it — that is the point — but he never costs a
+         * customer a working rider.
+         */
+        const cashPenalty = rider.cashBlockedAt ? CASH_PENALTY_KM : 0;
 
         return {
           riderId: rider.id,
           phone: rider.user.phone,
           distanceKm: Number.isFinite(distanceKm) ? Math.round(distanceKm * 100) / 100 : null,
-          reachKm: distanceKm + pingPenalty + zonePenalty,
+          reachKm: distanceKm + pingPenalty + zonePenalty + cashPenalty,
+          cashBlocked: Boolean(rider.cashBlockedAt),
           score: {
             distanceToPickupKm: Number.isFinite(distanceKm) ? Math.round(distanceKm * 100) / 100 : null,
             lastPingAgeMinutes: latest ? Math.round((Date.now() - latest.recordedAt.getTime()) / 60000) : null,
             sameZone: !zonePenalty,
             pingPenalty,
             zonePenalty,
+            cashPenalty,
           },
         };
       })
@@ -671,6 +700,31 @@ export class DispatchService {
       },
     });
     if (!assignment || assignment.riderId !== riderId) throw AppError.notFound('Offer');
+
+    /*
+     * THE WALL AT ACCEPT.
+     *
+     * A rider paused over unpaid cash commission still receives offers — that is
+     * deliberate, and it is the whole incentive: he sees the job, taps accept, and
+     * is told the exact amount he is holding. The app turns this refusal into a
+     * trip to the payment screen, so the debt is in front of him at the moment it
+     * costs him something.
+     */
+    const blocked = await this.prisma.rider.findUnique({
+      where: { id: riderId },
+      select: { cashBlockedAt: true },
+    });
+    if (blocked?.cashBlockedAt) {
+      const owed = await this.prisma.riderCashCommission.aggregate({
+        where: { riderId, status: 'OUTSTANDING' },
+        _sum: { amountKobo: true },
+      });
+      const amount = formatNaira(owed._sum.amountKobo ?? 0n);
+      throw AppError.forbidden(
+        `Pay ${amount} of outstanding cash commission to accept jobs. You are holding company money from a cash delivery — open Cash owed to clear it.`,
+        'CASH_COMMISSION_PAUSED',
+      );
+    }
 
     const agreedKobo = assignment.delivery.askKobo ?? assignment.delivery.chargeKobo;
     return this.conclude({

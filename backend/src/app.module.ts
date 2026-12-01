@@ -13,6 +13,7 @@ import { LedgerModule } from './ledger/ledger.module';
 import { WalletModule } from './wallet/wallet.module';
 import { PaymentsModule } from './payments/payments.module';
 import { WithdrawalsModule } from './withdrawals/withdrawals.module';
+import { CashCommissionModule } from './cash/cash-commission.module';
 import { PricingModule } from './pricing/pricing.module';
 import { DeliveriesModule } from './deliveries/deliveries.module';
 import { MapsModule } from './maps/maps.module';
@@ -60,6 +61,7 @@ import { PermissionsGuard } from './auth/guards/permissions.guard';
     WalletModule,
     PaymentsModule,
     WithdrawalsModule,
+    CashCommissionModule,
     MapsModule,
     TrackingModule,
     ReportsModule,

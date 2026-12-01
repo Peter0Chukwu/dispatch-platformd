@@ -228,13 +228,36 @@ enum JournalEventType {
   EXPENSE
   OPENING
   BALANCE_FIX
+  /// A rider's cash-commission debt settled (transfer, cash handover, offset).
+  CASH_SETTLEMENT
 }
 
 enum EarningStatus {
   PENDING
   AVAILABLE
   PAID
+  /// Cash-on-delivery: the rider kept this money in his own hand at the door.
+  /// It is never withdrawable, because it was never ours to pay out.
+  PAID_IN_CASH
   REVERTED
+}
+
+/// A cash-on-delivery job leaves the rider holding money that belongs to the
+/// company: our commission. One row per delivery, and it is the debt.
+enum CashCommissionStatus {
+  OUTSTANDING
+  SETTLED
+}
+
+enum CashSettlementMethod {
+  /// Deducted from earnings the platform already owes the rider.
+  EARNINGS_OFFSET
+  /// Rider transferred the money to the company's account.
+  BANK_TRANSFER
+  /// Rider handed cash to staff.
+  CASH
+  /// Staff wrote it off or corrected it by hand.
+  ADJUSTMENT
 }
 
 enum WithdrawalStatus {
@@ -394,6 +417,10 @@ model Rider {
   lastOnlineAt            DateTime?
   emergencyContactName    String?
   emergencyContactPhone   String?
+  /// Set by the cash-commission sweep when a rider has owed us commission for
+  /// longer than the grace period. While it is set the rider cannot go online or
+  /// take work; it is cleared automatically the moment the debt is settled.
+  cashBlockedAt           DateTime?
   maxConcurrentDeliveries Int? // null => system setting
   createdAt               DateTime            @default(now())
   updatedAt               DateTime            @updatedAt
@@ -413,6 +440,7 @@ model Rider {
   reviews     Review[]
   tickets     SupportTicket[]
   adjustments RiderAdjustment[]
+  cashCommissions RiderCashCommission[]
 
   @@index([approvalStatus, availability, branchId])
   @@index([serviceZoneId])
@@ -444,6 +472,7 @@ model Staff {
   recordedAdjustments RiderAdjustment[] @relation("AdjustmentRecorder")
   createdPricingRules PricingRule[]     @relation("PricingRuleCreator")
   acknowledgedAlerts  AdminAlert[]      @relation("AlertAcknowledger")
+  cashSettlements     RiderCashCommission[] @relation("CashCommissionSettler")
 
   @@index([branchId])
   @@map("staff")
@@ -804,6 +833,7 @@ model Delivery {
 
   otpHash      String?
   otpExpiresAt DateTime?
+  cashCommission RiderCashCommission?
   otpAttempts  Int       @default(0)
 
   shareToken          String?   @unique
@@ -1233,16 +1263,44 @@ model RiderEarning {
   @@map("rider_earnings")
 }
 
+model RiderCashCommission {
+  id         String               @id @default(uuid()) @db.Uuid
+  riderId    String               @db.Uuid
+  deliveryId String               @unique @db.Uuid
+  /// Exactly the commission on that delivery: charge minus the rider's net.
+  amountKobo BigInt
+  status     CashCommissionStatus @default(OUTSTANDING)
+  /// collectedAt + the grace period at the moment the debt was created, so
+  /// changing the setting later cannot move a deadline a rider is already racing.
+  dueAt      DateTime
+  settledAt  DateTime?
+  method     CashSettlementMethod?
+  reference  String?
+  settledById String?             @db.Uuid
+  createdAt  DateTime             @default(now())
+  updatedAt  DateTime             @updatedAt
+
+  rider     Rider    @relation(fields: [riderId], references: [id])
+  delivery  Delivery @relation(fields: [deliveryId], references: [id])
+  settledBy Staff?   @relation("CashCommissionSettler", fields: [settledById], references: [id])
+
+  @@index([riderId, status, dueAt])
+  @@index([status, dueAt])
+  @@map("rider_cash_commissions")
+}
+
 model RiderAdjustment {
   id           String   @id @default(uuid()) @db.Uuid
   riderId      String   @db.Uuid
   amountKobo   BigInt // positive bonus, negative penalty
   reason       String
-  recordedById String   @db.Uuid
+  /// Null when the platform recorded it on its own behalf: a rider clearing his
+  /// cash-commission debt out of his own earnings has no staff member to name.
+  recordedById String?  @db.Uuid
   createdAt    DateTime @default(now())
 
   rider    Rider @relation(fields: [riderId], references: [id])
-  recorder Staff @relation("AdjustmentRecorder", fields: [recordedById], references: [id])
+  recorder Staff? @relation("AdjustmentRecorder", fields: [recordedById], references: [id])
 
   @@index([riderId, createdAt(sort: Desc)])
   @@map("rider_adjustments")
@@ -1296,7 +1354,7 @@ model PricingRule {
   waitingFeePerMinKobo   BigInt   @default(0)
   additionalStopFeeKobo  BigInt   @default(0)
   sameDaySurchargeKobo   BigInt   @default(0)
-  defaultCommissionPct   Float    @default(20)
+  defaultCommissionPct   Float    @default(5)
   roundToKobo            Int      @default(50)
   createdById            String?  @db.Uuid
   createdAt              DateTime @default(now())

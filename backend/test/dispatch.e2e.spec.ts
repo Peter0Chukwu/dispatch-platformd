@@ -663,7 +663,18 @@ describe('Phase 4 — rider portal, offers and the delivery workflow', () => {
       const earning = await prisma.riderEarning.findUniqueOrThrow({ where: { deliveryId: delivery.id } });
       const deliveryRow = await prisma.delivery.findUniqueOrThrow({ where: { id: delivery.id } });
       expect(earning.netKobo + earning.commissionKobo).toBe(deliveryRow.chargeKobo);
-      expect(earning.status).toBe('PENDING');
+      /*
+       * This job was not prepaid, so the rider collected cash at the door: his
+       * earning is PAID_IN_CASH (never withdrawable, because he already has it),
+       * and the commission he is holding is recorded as a debt with a due date.
+       */
+      expect(earning.status).toBe('PAID_IN_CASH');
+      const owed = await prisma.riderCashCommission.findUniqueOrThrow({
+        where: { deliveryId: delivery.id },
+      });
+      expect(owed.amountKobo).toBe(earning.commissionKobo);
+      expect(owed.status).toBe('OUTSTANDING');
+      expect(done.body.cashCommission.amountKobo).toBe(owed.amountKobo.toString());
 
       // A second completion must not create a second payment.
       await request(app.getHttpServer())

@@ -30,3 +30,6 @@ backups/
 test-results/
 playwright-report/
 deploy/.env
+
+# Redis writes this into whatever directory it starts in — never ours to keep.
+dump.rdb

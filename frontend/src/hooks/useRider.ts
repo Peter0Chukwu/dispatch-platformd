@@ -53,6 +53,19 @@ export interface RiderProfile {
   missingDocuments: DocumentType[];
   canGoOnline: boolean;
   earnings: EarningsSummary;
+  /**
+   * Commission he is holding for the company after a cash delivery.
+   *
+   * `paused` is account-wide: while it is true he can sign in, go online and see
+   * offers, but accepting one is refused until he pays. The pause is deliberately
+   * *not* a lockout — the point is that he feels the work he is missing.
+   */
+  cashCommission: {
+    paused: boolean;
+    pausedAt: string | null;
+    owedKobo: string;
+    jobs: number;
+  };
 }
 
 export interface Offer {
@@ -101,6 +114,16 @@ export interface RiderJob {
   reference: string;
   status: string;
   statusLabel: string;
+  /**
+   * Present on the completion response for a cash job: the commission the rider is
+   * now holding, and when it is due. Null/absent on prepaid jobs.
+   */
+  cashCommission?: {
+    amountKobo: string;
+    amountFormatted: string;
+    dueAt: string;
+    message: string;
+  } | null;
   deliveryType: string;
   pickup: { address: string; landmark: string | null; lat: number; lng: number };
   destination: { address: string; landmark: string | null; lat: number; lng: number };
@@ -297,4 +320,94 @@ function invalidateJob(queryClient: ReturnType<typeof useQueryClient>, id: strin
   void queryClient.invalidateQueries({ queryKey: ['rider', 'jobs'] });
   void queryClient.invalidateQueries({ queryKey: ['rider', 'profile'] });
   void queryClient.invalidateQueries({ queryKey: ['rider', 'earnings'] });
+  // A cash job creates a commission debt — the badge on the overview must move.
+  void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
+}
+
+/* ───────────────────── cash-on-delivery commission ────────────────────── */
+
+export interface CashDebt {
+  id: string;
+  deliveryId: string;
+  reference: string;
+  amountKobo: string;
+  amountFormatted: string;
+  status: 'OUTSTANDING' | 'SETTLED';
+  collectedAt: string;
+  dueAt: string;
+  daysLate: number;
+  isOverdue: boolean;
+  settledAt: string | null;
+  method: 'EARNINGS_OFFSET' | 'BANK_TRANSFER' | 'CASH' | 'ADJUSTMENT' | null;
+  paymentReference: string | null;
+}
+
+export interface CashSummary {
+  outstandingKobo: string;
+  outstandingCount: number;
+  settledKobo: string;
+  settledCount: number;
+  nextDueAt: string | null;
+  overdueCount: number;
+  blocked: boolean;
+  blockedAt: string | null;
+  graceDays: number;
+  message: string;
+  offsettableKobo: string;
+  debts: CashDebt[];
+  formatted: { outstanding: string; settled: string; offsettable: string };
+}
+
+export interface CashSettlementResult {
+  settledKobo: string;
+  settledCount: number;
+  stillOwingKobo: string;
+  blocked: boolean;
+  unblocked: boolean;
+  formatted: { settled: string; stillOwing: string };
+}
+
+/**
+ * What the rider owes the company for cash jobs.
+ *
+ * Cached like every other rider read, and refetched on reconnect by the global
+ * query client — that is what makes this screen usable on a bad connection. The
+ * *actions* are deliberately not queued offline: a settlement the server never
+ * heard about must never look like a paid debt on his phone.
+ */
+export function useCashCommission() {
+  return useQuery({
+    queryKey: ['rider', 'cash'],
+    queryFn: () => api.get<CashSummary>('/rider/cash'),
+    // A paused rider needs this number to be right; it is also cheap.
+    refetchInterval: 60_000,
+  });
+}
+
+export function useSettleCashFromEarnings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (deliveryIds?: string[]) =>
+      api.post<CashSettlementResult>('/rider/cash/settle-from-earnings', deliveryIds ? { deliveryIds } : {}),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'earnings'] });
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'profile'] });
+      // Clearing the last debt lifts a pause, so the offers list can come back.
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'offers'] });
+    },
+  });
+}
+
+export function useDeclareCashPayment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { method: 'BANK_TRANSFER' | 'CASH'; reference?: string; deliveryIds?: string[] }) =>
+      api.post<CashSettlementResult>('/rider/cash/declare-payment', input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'profile'] });
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'offers'] });
+    },
+  });
 }

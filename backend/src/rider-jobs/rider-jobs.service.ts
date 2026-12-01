@@ -17,6 +17,7 @@ import { DispatchService } from '../dispatch/dispatch.service';
 import { LedgerService, type LedgerLineInput } from '../ledger/ledger.service';
 import { ACCOUNTS } from '../ledger/accounts';
 import { splitRevenue } from '../payments/payments.service';
+import { CashCommissionService } from '../cash/cash-commission.service';
 
 const hashOtp = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -50,6 +51,7 @@ export class RiderJobsService {
     private readonly realtime: RealtimeGateway,
     private readonly dispatch: DispatchService,
     private readonly ledger: LedgerService,
+    private readonly cashCommission: CashCommissionService,
   ) {}
 
   /** The job the rider is currently working, if any. */
@@ -307,6 +309,11 @@ export class RiderJobsService {
       });
 
       // Earnings are created ONCE per delivery (deliveryId is unique).
+      //
+      // On a cash job the rider is holding this money right now, so the earning is
+      // PAID_IN_CASH, not PENDING: it must never enter the withdrawal queue. Paying
+      // it out a second time is precisely the leak this module exists to stop.
+      const isCashJob = delivery.paymentStatus !== 'PAID';
       const earning = await tx.riderEarning.create({
         data: {
           riderId,
@@ -314,15 +321,30 @@ export class RiderJobsService {
           grossKobo: delivery.chargeKobo,
           commissionKobo,
           netKobo,
-          status: 'PENDING',
+          status: isCashJob ? 'PAID_IN_CASH' : 'PENDING',
           availableAt,
         },
       });
 
       // ── The money, posted the moment the job is done ──────────────────────
-      // If the customer did not prepay, the rider collected cash: that is a real
-      // payment, settled here so revenue is never recognised for money nobody got.
-      if (delivery.paymentStatus !== 'PAID') {
+      //
+      // CASH-ON-DELIVERY IS NOT A PAYMENT TO US. The rider collected the notes at
+      // the door, so the company does not hold that cash — the rider does. The
+      // honest entry is therefore:
+      //
+      //   Dr 1100 rider cash receivable   our commission, still in his pocket
+      //   Dr 5000 rider commission cost   the rider's share — he has been paid it
+      //   Cr 4000/4100 revenue            the full bill, recognised on delivery
+      //
+      // Nothing is credited to `2100 rider earnings payable`, because on a cash job
+      // no payable ever arises: he paid himself at the door. And the receivable is
+      // the commission alone, so it always equals what he actually owes us.
+      //
+      // and a RiderCashCommission row so the debt has a name, a due date and an
+      // amount the rider can see in the app. Nothing in this block assumes the
+      // money was ever banked.
+      let cashDebt: { id: string; amountKobo: bigint; dueAt: Date } | null = null;
+      if (isCashJob) {
         const cashPayment = await tx.payment.create({
           data: {
             deliveryId: delivery.id,
@@ -341,7 +363,16 @@ export class RiderJobsService {
           delivery.priceSnapshot,
         );
         const revenueLines: LedgerLineInput[] = [
-          { code: ACCOUNTS.CASH_CLEARING, debitKobo: delivery.chargeKobo, memo: `Cash collected on ${delivery.reference}` },
+          {
+            code: ACCOUNTS.RIDER_CASH_RECEIVABLE,
+            debitKobo: commissionKobo,
+            memo: `Commission held by rider on ${delivery.reference}`,
+          },
+          {
+            code: ACCOUNTS.RIDER_COMMISSION_COST,
+            debitKobo: netKobo,
+            memo: `Rider's share kept from the cash on ${delivery.reference}`,
+          },
           { code: ACCOUNTS.DELIVERY_REVENUE, creditKobo: deliveryRevenue, memo: 'Delivery revenue' },
         ];
         if (surchargeRevenue > 0n) {
@@ -363,11 +394,22 @@ export class RiderJobsService {
           tx,
         );
         await tx.delivery.update({ where: { id: delivery.id }, data: { paymentStatus: 'PAID' } });
+
+        // The debt itself, created in the same transaction as the delivery: a job
+        // can never be DELIVERED without the rider's IOU existing.
+        const debt = await this.cashCommission.accrueForDelivery(tx, {
+          riderId,
+          deliveryId: delivery.id,
+          amountKobo: commissionKobo,
+        });
+        if (debt) cashDebt = { id: debt.id, amountKobo: debt.amountKobo, dueAt: debt.dueAt };
       }
 
       // The rider's share becomes a liability of the company, not an expense paid
       // out of thin air: Dr rider commission cost / Cr rider earnings payable.
-      await this.ledger.post(
+      // A cash job already settled that payable above (he kept his share), so
+      // posting it here as well would credit him twice for the same money.
+      if (!isCashJob) await this.ledger.post(
         {
           eventType: 'EARNING_ACCRUAL',
           description: `Rider accrual for delivery ${delivery.reference}`,
@@ -381,16 +423,27 @@ export class RiderJobsService {
         tx,
       );
 
+      /*
+       * Free again the moment the job is done — unless this very job was a cash
+       * one that pushed him past his deadline mid-delivery. In that case the sweep
+       * has already paused him and re-onlining him here would undo the pause.
+       */
+      const stillBlocked = await tx.rider.findUnique({
+        where: { id: riderId },
+        select: { cashBlockedAt: true },
+      });
       await tx.rider.update({
         where: { id: riderId },
-        // Free again the moment the job is done, so the next offer can arrive.
-        data: { availability: 'ONLINE', completedCount: { increment: 1 } },
+        data: {
+          availability: stillBlocked?.cashBlockedAt ? 'OFFLINE' : 'ONLINE',
+          completedCount: { increment: 1 },
+        },
       });
 
       return { delivery: await tx.delivery.findUniqueOrThrow({
         where: { id: delivery.id },
         include: { statusHistory: { orderBy: { createdAt: 'asc' } }, earning: true },
-      }), earning };
+      }), earning, cashDebt };
     });
 
     this.logger.log(
@@ -413,7 +466,23 @@ export class RiderJobsService {
         netFormatted: formatNaira(updated.earning.netKobo),
         availableAt: updated.earning.availableAt,
         status: updated.earning.status,
+        /** Cash job: this share is already in the rider's hand, not owed to him. */
+        paidInCash: updated.earning.status === 'PAID_IN_CASH',
       },
+      /*
+       * On a cash job the rider now owes the company its commission. Telling him
+       * at the moment it happens — with the amount and the deadline — is the
+       * difference between a debt he clears and a debt that surprises him a week
+       * later when his account is paused.
+       */
+      cashCommission: updated.cashDebt
+        ? {
+            amountKobo: updated.cashDebt.amountKobo.toString(),
+            amountFormatted: formatNaira(updated.cashDebt.amountKobo),
+            dueAt: updated.cashDebt.dueAt,
+            message: `You are holding ${formatNaira(updated.cashDebt.amountKobo)} of company commission from this cash delivery.`,
+          }
+        : null,
     };
   }
 

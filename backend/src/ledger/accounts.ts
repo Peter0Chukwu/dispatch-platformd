@@ -12,6 +12,12 @@ export const ACCOUNTS = {
   PAYSTACK_CLEARING: '1010_PAYSTACK_CLEARING',
   FLUTTERWAVE_CLEARING: '1020_FLUTTERWAVE_CLEARING',
   BANK_MAIN: '1030_BANK_MAIN',
+  /**
+   * Commission a rider is holding in his own hand because he collected a
+   * cash-on-delivery bill. An asset: the company is owed this money. It clears
+   * when he transfers it, hands it over, or it is netted off his earnings.
+   */
+  RIDER_CASH_RECEIVABLE: '1100_RIDER_CASH_RECEIVABLE',
   CUSTOMER_WALLET_LIABILITY: '2000_CUSTOMER_WALLET_LIABILITY',
   RIDER_EARNINGS_PAYABLE: '2100_RIDER_EARNINGS_PAYABLE',
   WITHDRAWALS_PAYABLE: '2200_WITHDRAWALS_PAYABLE',

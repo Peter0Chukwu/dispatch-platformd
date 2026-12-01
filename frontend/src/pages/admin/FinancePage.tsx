@@ -23,18 +23,22 @@ import {
   useAdminRefunds,
   useAdminWithdrawals,
   useCreateRefund,
+  useCashCommissionTotals,
+  useCashCommissions,
   useFinanceSummary,
   usePayWithdrawal,
+  useSettleCashCommission,
   useReconciliation,
   useWithdrawalDecision,
   type AdminPayment,
+  type CashCommissionRow,
   type Reconciliation,
   type RefundRecord,
   type WithdrawalRecord,
 } from '../../hooks/usePayments';
 import { useApiError, useAuth } from '../../contexts/AuthContext';
 
-type TabKey = 'overview' | 'reconciliation' | 'payments' | 'withdrawals' | 'refunds';
+type TabKey = 'overview' | 'reconciliation' | 'payments' | 'withdrawals' | 'refunds' | 'cash';
 
 const dateTime = (value: string | null) => (value ? new Date(value).toLocaleString('en-NG', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
 
@@ -67,6 +71,7 @@ export default function FinancePage() {
     { value: 'payments' as const, label: 'Payments' },
     { value: 'withdrawals' as const, label: 'Withdrawals' },
     { value: 'refunds' as const, label: 'Refunds' },
+    { value: 'cash' as const, label: 'Cash owed' },
   ];
 
   return (
@@ -97,6 +102,7 @@ export default function FinancePage() {
           />
         )}
         {tab === 'refunds' && <RefundsTab />}
+        {tab === 'cash' && <CashTab canWrite={hasPermission('finance:refund:write')} />}
       </div>
     </PortalShell>
   );
@@ -171,6 +177,12 @@ function OverviewTab({
             <CardBody className="space-y-2.5 text-sm">
               <Row label="Accrued to riders (gross)" value={formatKobo(data.riders.grossKobo)} />
               <Row label="Commission kept" value={formatKobo(data.riders.commissionKobo)} />
+              {/*
+                Two different deductions, and staff must never read one as the other:
+                this is OUR cut of the delivery charge; the gateway's fee is a separate
+                line above, kept by Paystack/Flutterwave, and never netted out of here.
+              */}
+              <p className=" -mt-1 text-xs text-ink-500">Our cut of each delivery charge — gateway fees are separate.</p>
               <Row label="Paid out" value={data.riders.paidOutFormatted} />
               <Row label="Queued for approval" value={data.riders.pendingValueFormatted} strong />
             </CardBody>
@@ -191,6 +203,162 @@ function OverviewTab({
           </Card>
         </div>
       </div>
+    </div>
+  );
+}
+
+/* ────────────────────────── cash owed by riders ─────────────────────────── */
+
+/**
+ * THE COMMISSION RIDERS ARE HOLDING
+ *
+ * On a cash-on-delivery job the rider collects the money, so the company's
+ * commission sits in his pocket until he pays it over. This is the queue of those
+ * debts: how much is out there, how much is late enough to have paused an account,
+ * and the reference a settlement is matched against.
+ *
+ * Staff can record a handover (CASH) or write a debt off (ADJUSTMENT); both post a
+ * journal entry, so nothing here moves money invisibly.
+ */
+function CashTab({ canWrite }: { canWrite: boolean }) {
+  const [status, setStatus] = useState<'OUTSTANDING' | 'SETTLED' | 'OVERDUE'>('OUTSTANDING');
+  const totals = useCashCommissionTotals(true);
+  const list = useCashCommissions(true, status);
+  const settle = useSettleCashCommission();
+  const { notify } = useToast();
+
+  const record = async (row: CashCommissionRow, method: 'CASH' | 'ADJUSTMENT') => {
+    try {
+      await settle.mutateAsync({ riderId: row.riderId, method, deliveryIds: [row.id] });
+      notify({
+        tone: 'success',
+        title: 'Commission recorded as settled',
+        description: `${row.amountFormatted} from ${row.riderName} (${row.reference}).`,
+      });
+    } catch (error) {
+      notify({
+        tone: 'error',
+        title: 'Could not record that',
+        description: useApiError(error) ?? 'Please try again.',
+      });
+    }
+  };
+
+  const columns: Column<CashCommissionRow>[] = [
+    {
+      key: 'rider',
+      header: 'Rider',
+      render: (row) => (
+        <div>
+          <p className="font-semibold text-ink-900">{row.riderName}</p>
+          <p className="font-mono text-xs text-ink-500">{row.riderCode}</p>
+        </div>
+      ),
+    },
+    {
+      key: 'delivery',
+      header: 'Cash job',
+      render: (row) => <span className="font-mono text-xs text-ink-700">{row.reference}</span>,
+      hideOnMobile: true,
+    },
+    {
+      key: 'amount',
+      header: 'Owed',
+      align: 'right',
+      render: (row) => <span className="font-semibold tabular-nums text-ink-900">{row.amountFormatted}</span>,
+    },
+    {
+      key: 'due',
+      header: 'Due',
+      render: (row) => (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs text-ink-600">{new Date(row.dueAt).toLocaleDateString('en-NG')}</span>
+          {row.status === 'OUTSTANDING' && row.isOverdue && <Badge tone="danger">overdue</Badge>}
+          {row.status === 'SETTLED' && row.method && <Badge tone="success">{row.method.replace('_', ' ').toLowerCase()}</Badge>}
+        </div>
+      ),
+    },
+    {
+      key: 'account',
+      header: 'Account',
+      render: (row) =>
+        row.paused ? <Badge tone="danger">paused</Badge> : <Badge tone="neutral">active</Badge>,
+      hideOnMobile: true,
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (row) =>
+        row.status === 'SETTLED' || !canWrite ? null : (
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="secondary" onClick={() => void record(row, 'CASH')} isLoading={settle.isPending}>
+              Cash received
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => void record(row, 'ADJUSTMENT')}>
+              Write off
+            </Button>
+          </div>
+        ),
+    },
+  ];
+
+  const filter = (
+    <div className="flex flex-wrap gap-2">
+      {(['OUTSTANDING', 'OVERDUE', 'SETTLED'] as const).map((value) => (
+        <Button
+          key={value}
+          size="sm"
+          variant={status === value ? 'primary' : 'secondary'}
+          onClick={() => setStatus(value)}
+        >
+          {value === 'OUTSTANDING' ? 'Outstanding' : value === 'OVERDUE' ? 'Overdue' : 'Settled'}
+        </Button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          label="Commission held by riders"
+          value={totals.data?.formatted.outstanding ?? '—'}
+          hint={`${totals.data?.outstandingCount ?? 0} cash job${totals.data?.outstandingCount === 1 ? '' : 's'}`}
+        />
+        <StatCard
+          label="Overdue"
+          value={totals.data?.formatted.overdue ?? '—'}
+          hint={`${totals.data?.overdueCount ?? 0} past the ${totals.data?.graceDays ?? 7}-day window`}
+        />
+        <StatCard label="Paused accounts" value={String(totals.data?.pausedRiders ?? 0)} hint="paused automatically" />
+        <StatCard label="Recovered to date" value={totals.data?.formatted.settled ?? '—'} hint={`${totals.data?.settledCount ?? 0} settled`} />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {filter}
+        {status === 'OVERDUE' && (
+          <p className="text-xs text-ink-500">
+            These riders cannot go online until they clear what they hold. Clearing it releases them automatically.
+          </p>
+        )}
+      </div>
+
+      {list.isError ? (
+        <ErrorState title="Could not load cash commissions" onRetry={() => void list.refetch()} />
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={list.data?.items}
+          isLoading={list.isLoading}
+          emptyTitle={status === 'SETTLED' ? 'Nothing settled yet' : 'No cash commission outstanding'}
+          emptyDescription={
+            status === 'SETTLED'
+              ? 'Every settled debt will appear here with the method it was cleared by.'
+              : 'Every cash-on-delivery job creates a debt for the rider. None are open right now.'
+          }
+        />
+      )}
     </div>
   );
 }
