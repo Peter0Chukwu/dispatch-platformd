@@ -5,6 +5,7 @@
     "moduleResolution": "node",
     "outDir": "./dist",
     "baseUrl": "./",
+    "ignoreDeprecations": "6.0",
     "rootDir": ".",
     "experimentalDecorators": true,
     "emitDecoratorMetadata": true,
