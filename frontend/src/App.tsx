@@ -117,9 +117,9 @@ export default function App() {
         />
         {/* Public tracking: the share link is the credential, so no auth wrapper. */}
         <Route path="/track/:token" element={<TrackPage />} />
-        {/* The two documents the sign-up checkbox points at. Public, indexable,
-            and reachable without an account — a person must be able to read what
-            they are agreeing to before creating one. */}
+        {/* The two documents the sign-up checkbox points at. Public and reachable
+            without an account — a person must be able to read what they are agreeing
+            to before creating one. */}
         <Route path="/terms" element={<TermsPage />} />
         <Route path="/privacy" element={<PrivacyPage />} />
         <Route

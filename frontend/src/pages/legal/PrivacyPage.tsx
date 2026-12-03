@@ -15,7 +15,7 @@ export default function PrivacyPage() {
       title="Privacy & NDPR policy"
       subtitle="Your data"
       updated={LEGAL_ENTITY.lastUpdated}
-      intro={`Traders Welfare Logistics carries parcels, and carrying a parcel means knowing an address, a phone number and a name. This policy says exactly what we collect, why, who else sees it, where it is stored, how long we keep it, and how to make us delete it. It is written for the Nigeria Data Protection Act 2023, and it describes the platform as it actually works rather than as a template imagines it might.`}
+      intro="Traders Welfare Logistics carries parcels, and carrying a parcel means knowing an address, a phone number and a name. This policy says exactly what we collect, why, who else sees it, where it is stored, how long we keep it, and how to make us delete it. It is written for the Nigeria Data Protection Act 2023, and it describes the platform as it actually works rather than as a template imagines it might."
       sections={privacySections}
       other={{ label: 'Terms of service', to: '/terms' }}
     />

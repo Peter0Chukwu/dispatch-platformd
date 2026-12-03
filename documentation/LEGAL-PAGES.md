@@ -22,18 +22,46 @@ able to read what they are agreeing to even if the API is down.
 
 All of those open in a new tab, so nobody loses a half-filled form.
 
-## Before you deploy: five edits
+## Before you deploy: two edits, three optional
 
 In `frontend/src/content/legal.ts`, `LEGAL_ENTITY`:
 
+**Must do now**
+
 1. `registeredName` — exactly as it appears on your CAC certificate, including the suffix.
-2. `rcNumber` — `RC 1234567`.
-3. `registeredOffice` — the address on your CAC filing.
-4. `supportEmail`, `privacyEmail`, `supportPhone` — these must be real. The two addresses are
-   published on a public page; if they bounce, a regulator and a customer both find out.
-   Cheapest route: Cloudflare Email Routing to your Gmail (free), or change the constants to
-   addresses that already exist.
-5. `lastUpdated` — the day you publish.
+2. `lastUpdated` — the day you publish.
+
+**Optional, and the pages render correctly without them**
+
+3. `rcNumber` — an **empty string** omits the RC number entirely, which is better than
+   printing a fake one: an RC number is a checkable statement about a registered company.
+   Set it the moment you have it and every document picks it up (`registrationLabel`).
+4. `registeredOffice` — the address on your CAC filing. It is currently a city, which is not
+   wrong, but the full office address is what a regulator expects.
+5. `supportPhone` — empty omits the phone line; set it in `+234` form when you have one you
+   actually answer.
+
+**Already working, swap when you have the mailbox**
+
+`supportEmail` and `privacyEmail` are set to Gmail `+tag` aliases:
+
+```
+peterexchukwu+support@gmail.com
+peterexchukwu+privacy@gmail.com
+```
+
+Both land in one inbox and sort themselves, which is why they are a better placeholder than
+`support@traderswelfarelogistics.online` — that address does not receive mail yet, and a
+published contact address that bounces is worse than none. When you have a real mailbox on
+your own domain (Cloudflare Email Routing is free), change those two lines and nothing else:
+
+```ts
+supportEmail: 'support@traderswelfarelogistics.online',
+privacyEmail: 'privacy@traderswelfarelogistics.online',
+```
+
+Nothing else in either document hard-codes a contact detail — every mention comes from this
+block.
 
 ## What a lawyer should look at
 

@@ -5,7 +5,6 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
 import { queryClient } from './lib/queryClient';
 import { ToastProvider } from './components/ui';
-import { DevModeBanner } from './components/layout/DevModeBanner';
 import { AuthProvider } from './contexts/AuthContext';
 import './styles/globals.css';
 
@@ -18,7 +17,6 @@ createRoot(container).render(
       <BrowserRouter>
         <AuthProvider>
           <ToastProvider>
-            <DevModeBanner />
             <App />
           </ToastProvider>
         </AuthProvider>

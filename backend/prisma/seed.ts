@@ -223,9 +223,6 @@ async function seedSuperAdmin() {
  * that they mean it:  SEED_ALLOW_PRODUCTION=true. And even then it refuses to seed the
  * published password, because "I meant to do it" and "I meant to publish my admin password"
  * are different sentences.
- *
- * Seeding a fresh environment is still a supported, documented operation — you just have to
- * supply a real address and a real password, which you should be doing anyway.
  */
 const DEMO_ADMIN_EMAIL = 'admin@dispatch.test';
 const DEMO_ADMIN_PASSWORD = 'Admin@12345';
@@ -243,8 +240,7 @@ function assertSafeToSeed() {
         'accident is how a demonstration password ends up guarding a live business.',
         'If this is genuinely the database you mean to seed:',
         '',
-        '  SEED_ALLOW_PRODUCTION=true SUPER_ADMIN_EMAIL=you@yourcompany.com \\',
-        '  SUPER_ADMIN_PASSWORD=<a real password> npm run db:seed',
+        '  SEED_ALLOW_PRODUCTION=true SUPER_ADMIN_EMAIL=you@yourcompany.com SUPER_ADMIN_PASSWORD=<real> npm run db:seed',
         '',
         'See documentation/CREDENTIALS.md.',
       ].join('\n'),

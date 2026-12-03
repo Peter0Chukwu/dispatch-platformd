@@ -1,93 +1,89 @@
 # What is in this zip, and what to do with it
 
-**10 frontend files, 1 backend file, 9 documentation files.** Nothing else in the project
-changes. Extract it over the root of your repository — every file is at its real path, so
-`frontend/src/App.tsx` overwrites `frontend/src/App.tsx` and nothing moves.
+**11 frontend files, 1 backend file, 9 documentation files.** Extract over the root of your
+repository — every file is at its real path, so nothing moves.
 
 ```
 powershell -NoProfile -Command "Expand-Archive -Path $HOME\Downloads\twl-legal-pages.zip -DestinationPath . -Force"
 ```
 
-(run it from the folder that contains `frontend`, `backend`, `packages`, `documentation`)
-
 ---
 
-## 1. Five details only you can fill in
+## 1. The yellow ribbon is gone
 
-Open `frontend/src/content/legal.ts` and edit the block at the top:
+`frontend/src/main.tsx` no longer mounts `DevModeBanner`, so the amber strip
+*"TEST MODE · no real money moves and no real messages are sent"* is deleted from the app.
+It had also stopped being true: SMS, email, storage and push are live, and only card payments
+are simulated.
 
-```ts
-export const LEGAL_ENTITY = {
-  registeredName: 'Traders Welfare Logistics Limited',  // exactly as on your CAC certificate
-  rcNumber: 'RC 0000000',                               // your real RC number
-  registeredOffice: 'Benin City, Edo State, Nigeria',   // the address on the CAC filing
-  supportEmail: 'support@traderswelfarelogistics.online',
-  privacyEmail: 'privacy@traderswelfarelogistics.online',
-  supportPhone: '+234 000 000 0000',                    // a number you answer
-  lastUpdated: '2 December 2026',                       // the day you publish
-};
+Nothing is lost by removing it, because the warning still appears **where money is charged** —
+`PaymentPanel.tsx` prints "Payments are in test mode, so no real money leaves any account" on
+the payment screen itself, and only when the gateway really is simulated. A warning at the
+point of payment is worth more than a strip across every page.
+
+Tidy-up, if you want a clean tree (nothing imports it any more):
+
+```
+del frontend\src\components\layout\DevModeBanner.tsx
+rmdir frontend\src\components\layout
 ```
 
-Those two email addresses are now published on a public page. If they bounce, a customer
-finds out and so does a regulator. Cheapest fix: Cloudflare Email Routing (free) sending
-`support@` and `privacy@` to your Gmail — or point both constants at an address you already
-own.
+## 2. The details you were told to leave for later are now harmless
 
-## 2. Build it before you push
+| Field | Behaviour today | What to do later |
+| --- | --- | --- |
+| `rcNumber` | **empty** — the pages omit it. No `RC 0000000` anywhere | paste it in when the certificate is in hand |
+| `supportPhone` | **empty** — the phone line is omitted | set it in `+234` form when you have a line you answer |
+| `supportEmail` | works **now**: `peterexchukwu+support@gmail.com` | swap to `support@traderswelfarelogistics.online` when that mailbox exists |
+| `privacyEmail` | works **now**: `peterexchukwu+privacy@gmail.com` | swap to `privacy@traderswelfarelogistics.online` |
+| `registeredName` | `Traders Welfare Logistics Limited` | match the CAC certificate exactly |
+| `lastUpdated` | `2 December 2026` | the day you publish |
+
+Why aliases rather than the domain addresses: `support@traderswelfarelogistics.online` does not
+receive mail yet, and a published contact address that bounces is worse than none — NDPR
+requires that a data subject can reach the controller. The `+tag` aliases arrive in your
+existing inbox and keep support mail and privacy requests apart. When you set up Cloudflare
+Email Routing (free, ~10 minutes), change two lines in `frontend/src/content/legal.ts` and
+nothing else.
+
+## 3. Build it before you push
 
 ```
 npm ci --include=dev --workspace @dispatch/web --workspace @dispatch/shared --include-workspace-root
 npm run build -w @dispatch/web
 ```
 
-Green means the pages compile. (Verified here: `tsc --noEmit` clean, `vite build` clean,
-`/terms` and `/privacy` both return 200 from a production build.)
+Verified here: `vite build` (which runs `tsc -b` first) is clean, both legal pages render
+server-side with no placeholder text surviving, and the ribbon copy is absent from the built
+bundle.
 
-## 3. Deploy
+## 4. Deploy
 
-Only the **web** service needs rebuilding — no database migration, no API code changed:
+Only the **web** service needs rebuilding — no migration, no API code changed.
 
 ```
 git add -A
-git commit -m "legal pages + credential scrub"
+git commit -m "legal pages, optional entity details, remove test-mode ribbon, credential scrub"
 git push
 ```
 
-Then Northflank → your **web** service → **Rebuild** with the new commit SHA. The API service
-does not need touching, though rebuilding it is harmless (`prisma/seed.ts` gained a guard).
+Northflank → **web** service → **Rebuild** with the new commit SHA.
 
-## 4. Check it live
-
-Open, signed out:
+## 5. Check it live, signed out
 
 - `https://traderswelfarelogistics.online/terms`
 - `https://traderswelfarelogistics.online/privacy`
+- `https://traderswelfarelogistics.online/` — no amber strip at the top of any page
 
-Both must render as documents, not a blank app shell. Click two or three headings in the
-right-hand index. Then sign out and open `/register`: the two links in the checkbox must open
-the pages in a new tab.
+## 6. What else changed
 
-## 5. What else changed
-
-- `documentation/CREDENTIALS.md` — **read this one.** Where the production admin credentials
-  live (nowhere in the repo), how to rotate the identity in the right order, and what to
-  rotate after a leak. It replaces every password that used to be written down here.
+- `documentation/CREDENTIALS.md` — where the production admin credentials live (nowhere in the
+  repo), how to rotate the identity in the right order, what to rotate after a leak.
 - `documentation/LEGAL-PAGES.md` — how the pages work, where they are linked, what a lawyer
-  should read.
+  should read, and the exact two-line swap for the contact addresses.
 - `documentation/LAUNCH-READINESS.md` — the demo-admin item is marked closed with the
-  verification, and the legal row is no longer "Missing".
-- `documentation/DEMO-SCRIPT.md`, `OPEN-IN-BROWSER.md`, `LOCAL-SETUP.md`, `RUNBOOK.md`,
-  `PHASE-LOG/PHASE-2.md`, `PHASE-LOG/PHASE-4.md` — the published demo pair is gone from the
-  demo instructions; the local-development mentions keep an explicit "local only" warning.
-- `backend/prisma/seed.ts` — refuses to run against `NODE_ENV=production` unless
-  `SEED_ALLOW_PRODUCTION=true`, and refuses the published password even then. So a re-seed
-  can no longer recreate `admin@dispatch.test` on a live database.
-
-## What this does not do
-
-It does not make the terms legally perfect. It states, in plain language, what the platform
-actually does — the 5% commission, the 7-day cash window and the automatic pause, the ID
-documents riders upload, the London database, the payment and messaging processors — and it
-gives a Nigerian lawyer something worth marking up. Two clauses deserve that attention
-before you scale: the liability cap (terms §9) and the cross-border transfer wording
-(privacy §7).
+  verification; the legal row is no longer "Missing".
+- `DEMO-SCRIPT.md`, `OPEN-IN-BROWSER.md`, `LOCAL-SETUP.md`, `RUNBOOK.md`, `PHASE-LOG/*` — the
+  published demo pair is gone; local-development mentions sit under an explicit warning.
+- `backend/prisma/seed.ts` — refuses `NODE_ENV=production` unless `SEED_ALLOW_PRODUCTION=true`,
+  and refuses the published password even then.

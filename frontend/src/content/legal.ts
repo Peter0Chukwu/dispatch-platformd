@@ -18,16 +18,36 @@
 export const LEGAL_ENTITY = {
   /** TODO: the exact name on your CAC certificate, including the suffix. */
   registeredName: 'Traders Welfare Logistics Limited',
-  /** TODO: your RC number, e.g. 'RC 1234567'. */
-  rcNumber: 'RC 0000000',
   tradingName: 'Traders Welfare Logistics',
+  /**
+   * OPTIONAL — leave an empty string until you have it. Most documents print the RC
+   * number beside the company name; a fake one is worse than none, because it is a
+   * statement of fact about a registered company that anyone can check at the CAC.
+   * Empty means the pages simply omit it (see `registrationLabel`).
+   */
+  rcNumber: '' as string,
   /** TODO: the registered office address on your CAC filing. */
   registeredOffice: 'Benin City, Edo State, Nigeria',
   siteUrl: 'https://traderswelfarelogistics.online',
-  supportEmail: 'support@traderswelfarelogistics.online',
-  privacyEmail: 'privacy@traderswelfarelogistics.online',
-  /** TODO: a number you actually answer, in +234 form. */
-  supportPhone: '+234 000 000 0000',
+  /**
+   * These two addresses are published on a public page, and NDPR requires that a data
+   * subject can actually reach the controller — so they must be addresses that receive
+   * mail today, not ones that will exist later.
+   *
+   * They are set to Gmail "+tag" aliases, which deliver into one inbox while keeping
+   * support mail and privacy requests apart, and they work immediately. When you have a
+   * mailbox on your own domain, change these two lines and nothing else:
+   *
+   *   supportEmail: 'support@traderswelfarelogistics.online',
+   *   privacyEmail: 'privacy@traderswelfarelogistics.online',
+   */
+  supportEmail: 'peterexchukwu+support@gmail.com',
+  privacyEmail: 'peterexchukwu+privacy@gmail.com',
+  /**
+   * OPTIONAL — an empty string omits the phone number from the documents rather than
+   * printing one that rings nowhere. Set it in +234 form when you have a line you answer.
+   */
+  supportPhone: '' as string,
   jurisdiction: 'Edo State, Nigeria',
   /** TODO: the day you publish these pages. */
   lastUpdated: '2 December 2026',
@@ -35,6 +55,11 @@ export const LEGAL_ENTITY = {
   regulator: 'Nigeria Data Protection Commission',
   regulatorShort: 'NDPC',
 } as const;
+
+/** ` (RC 1234567)`, or nothing at all when the number is not known yet. */
+export const registrationLabel = LEGAL_ENTITY.rcNumber ? ` (${LEGAL_ENTITY.rcNumber})` : '';
+/** ` · +234 803 000 0000`, or nothing when no phone number is published. */
+export const phoneLabel = LEGAL_ENTITY.supportPhone ? ` · ${LEGAL_ENTITY.supportPhone}` : '';
 
 /** How long we hold rider money before pausing the account. Must match the backend. */
 export const CASH_GRACE_DAYS = 7;
@@ -69,7 +94,7 @@ export const termsSections: LegalSection[] = [
     blocks: [
       {
         kind: 'p',
-        text: `${LEGAL_ENTITY.tradingName} is the trading name of ${LEGAL_ENTITY.registeredName} (${LEGAL_ENTITY.rcNumber}), a company registered in the Federal Republic of Nigeria with its registered office at ${LEGAL_ENTITY.registeredOffice}. In these terms, "we", "us" and "our" mean that company.`,
+        text: `${LEGAL_ENTITY.tradingName} is the trading name of ${LEGAL_ENTITY.registeredName}${registrationLabel}, a company registered in the Federal Republic of Nigeria with its registered office at ${LEGAL_ENTITY.registeredOffice}. In these terms, "we", "us" and "our" mean that company.`,
       },
       {
         kind: 'p',
@@ -149,8 +174,7 @@ export const termsSections: LegalSection[] = [
         items: [
           'Card, transfer and USSD payments are processed by Paystack. We never see or store your full card number. Paystack’s own processing fee is charged by Paystack and is separate from anything we charge a rider.',
           'Cash on delivery means the rider collects the fare in cash from the recipient. The rider is accountable to us for that money.',
-          'We charge riders a commission of ' +
-            `${RIDER_COMMISSION_PCT}% of the delivery fare, which is separate from Paystack’s processing fee and is shown to the rider on every job before they accept it.`,
+          `We charge riders a commission of ${RIDER_COMMISSION_PCT}% of the delivery fare, which is separate from Paystack’s processing fee and is shown to the rider on every job before they accept it.`,
           'Wallet credit is not withdrawable in cash except as a refund of a payment you made, processed under section 10.',
         ],
       },
@@ -348,7 +372,7 @@ export const termsSections: LegalSection[] = [
     blocks: [
       {
         kind: 'p',
-        text: `Beyond the claim cap in section 9, our total liability to you in connection with the service is limited to the total fees you paid us in the three months before the event giving rise to the claim. We are not liable for loss of profit, loss of business, loss of data caused by your own act, or any indirect loss.`,
+        text: 'Beyond the claim cap in section 9, our total liability to you in connection with the service is limited to the total fees you paid us in the three months before the event giving rise to the claim. We are not liable for loss of profit, loss of business, loss of data caused by your own act, or any indirect loss.',
       },
       {
         kind: 'p',
@@ -386,7 +410,7 @@ export const termsSections: LegalSection[] = [
     blocks: [
       {
         kind: 'p',
-        text: `${LEGAL_ENTITY.registeredName} (${LEGAL_ENTITY.rcNumber})\n${LEGAL_ENTITY.registeredOffice}\nSupport: ${LEGAL_ENTITY.supportEmail} · ${LEGAL_ENTITY.supportPhone}\nData protection: ${LEGAL_ENTITY.privacyEmail}`,
+        text: `${LEGAL_ENTITY.registeredName}${registrationLabel}\n${LEGAL_ENTITY.registeredOffice}\nSupport: ${LEGAL_ENTITY.supportEmail}${phoneLabel}\nData protection: ${LEGAL_ENTITY.privacyEmail}`,
       },
       {
         kind: 'p',
@@ -407,7 +431,7 @@ export const privacySections: LegalSection[] = [
     blocks: [
       {
         kind: 'p',
-        text: `${LEGAL_ENTITY.registeredName} (${LEGAL_ENTITY.rcNumber}) is the data controller for the personal information described in this policy. We are registered in Nigeria and we are subject to the Nigeria Data Protection Act 2023 and the regulations made under it.`,
+        text: `${LEGAL_ENTITY.registeredName}${registrationLabel} is the data controller for the personal information described in this policy. We are registered in Nigeria and we are subject to the Nigeria Data Protection Act 2023 and the regulations made under it.`,
       },
       {
         kind: 'p',
@@ -662,11 +686,11 @@ export const privacySections: LegalSection[] = [
     blocks: [
       {
         kind: 'p',
-        text: `We will date every version of this policy on this page. Where a change materially affects what we collect or who we share it with, we will notify you by email or in-app before it takes effect.`,
+        text: 'We will date every version of this policy on this page. Where a change materially affects what we collect or who we share it with, we will notify you by email or in-app before it takes effect.',
       },
       {
         kind: 'p',
-        text: `Data protection contact: ${LEGAL_ENTITY.privacyEmail}\nGeneral support: ${LEGAL_ENTITY.supportEmail} · ${LEGAL_ENTITY.supportPhone}\n${LEGAL_ENTITY.registeredName}, ${LEGAL_ENTITY.registeredOffice}`,
+        text: `Data protection contact: ${LEGAL_ENTITY.privacyEmail}\nGeneral support: ${LEGAL_ENTITY.supportEmail}${phoneLabel}\n${LEGAL_ENTITY.registeredName}, ${LEGAL_ENTITY.registeredOffice}`,
       },
     ],
   },

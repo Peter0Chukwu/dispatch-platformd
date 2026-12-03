@@ -1,6 +1,11 @@
 import { Link } from 'react-router-dom';
 import { BrandMark } from '../../components/BrandMark';
-import { LEGAL_ENTITY, type LegalBlock, type LegalSection } from '../../content/legal';
+import {
+  LEGAL_ENTITY,
+  registrationLabel,
+  type LegalBlock,
+  type LegalSection,
+} from '../../content/legal';
 
 /**
  * The shell both legal documents share.
@@ -10,6 +15,9 @@ import { LEGAL_ENTITY, type LegalBlock, type LegalSection } from '../../content/
  * and both deserve to find a document rather than a funnel. The index on the right exists
  * because these documents are long by necessity, and a reader who wants §8 should not have
  * to scroll.
+ *
+ * Optional company details (RC number, phone) are rendered only when present — a public
+ * document must not print a placeholder that reads like a fact.
  */
 
 function Block({ block }: { block: LegalBlock }) {
@@ -91,7 +99,8 @@ export function LegalPage({
           <p className="text-xs font-semibold uppercase tracking-wide text-brand-600">{subtitle}</p>
           <h1 className="mt-2 text-3xl font-bold tracking-tight text-ink-900 sm:text-4xl">{title}</h1>
           <p className="mt-3 text-sm text-ink-500">
-            Last updated {updated} · {LEGAL_ENTITY.registeredName} ({LEGAL_ENTITY.rcNumber})
+            Last updated {updated} · {LEGAL_ENTITY.registeredName}
+            {registrationLabel}
           </p>
           <p className="mt-6 border-l-2 border-brand-300 pl-4 text-[15px] leading-7 text-ink-600">
             {intro}
@@ -112,10 +121,35 @@ export function LegalPage({
             <p className="text-sm font-semibold text-ink-900">Questions about this document</p>
             <p className="mt-2 text-sm leading-6 text-ink-600">
               Write to{' '}
-              <a className="font-medium text-brand-700 hover:underline" href={`mailto:${LEGAL_ENTITY.supportEmail}`}>
+              <a
+                className="font-medium text-brand-700 hover:underline"
+                href={`mailto:${LEGAL_ENTITY.supportEmail}`}
+              >
                 {LEGAL_ENTITY.supportEmail}
               </a>
+              {LEGAL_ENTITY.supportPhone && (
+                <>
+                  {' '}
+                  or call{' '}
+                  <a
+                    className="font-medium text-brand-700 hover:underline"
+                    href={`tel:${LEGAL_ENTITY.supportPhone.replace(/\s/g, '')}`}
+                  >
+                    {LEGAL_ENTITY.supportPhone}
+                  </a>
+                </>
+              )}
               . We answer within 30 days, and usually a great deal sooner than that.
+            </p>
+            <p className="mt-2 text-sm leading-6 text-ink-600">
+              Data protection requests go to{' '}
+              <a
+                className="font-medium text-brand-700 hover:underline"
+                href={`mailto:${LEGAL_ENTITY.privacyEmail}`}
+              >
+                {LEGAL_ENTITY.privacyEmail}
+              </a>
+              .
             </p>
           </div>
 
