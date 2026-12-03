@@ -21,14 +21,17 @@ the 20-step test drives. It is not a video and not a mock.
 
 ### Sign-in details
 
-The database is seeded with one account per portal. All three use the same password pattern — capital
-first letter, `@12345`:
+Production has **one** staff account: the owner's. Its address and password are in
+`documentation/CREDENTIALS.md` and nowhere else.
 
-| Portal | Email | Password |
-|---|---|---|
-| **Admin** (command centre) | `admin@dispatch.test` | `Admin@12345` |
-| **Rider** (phone app) | `demo.rider@dispatch.test` | `Rider@12345` |
-| **Customer** | `demo.customer@dispatch.test` | `Customer@12345` |
+| Portal | How to sign in |
+|---|---|
+| **Admin** (command centre) | the owner's account |
+| **Customer** | register at `/register` — no seeded account exists |
+| **Rider** | register at `/register-rider`, then approve the rider in admin → Riders |
+
+> Running against a **local** database instead? `npm run db:seed` creates the `@dispatch.test`
+> trio and `LOCAL-SETUP.md` lists them. Those accounts must never exist in production.
 
 The login screen has a portal selector at the top. It is not cosmetic: the audience is checked on the
 server, so an admin account cannot obtain a customer token, and a customer cannot sign in through the

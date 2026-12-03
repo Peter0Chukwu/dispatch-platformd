@@ -340,6 +340,8 @@ export default function LandingPage() {
             <Link to="/login?portal=rider" className="transition-colors hover:text-white">
               Rider sign in
             </Link>
+            <Link to="/terms" className="transition-colors hover:text-white">Terms</Link>
+            <Link to="/privacy" className="transition-colors hover:text-white">Privacy &amp; NDPR</Link>
             <span className="text-brand-500">Staff access is by invitation</span>
           </div>
         </div>

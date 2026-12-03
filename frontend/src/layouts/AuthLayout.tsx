@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { BrandMark } from '../components/BrandMark';
+import { LEGAL_ENTITY } from '../content/legal';
 
 /** Split-screen shell for every authentication screen. */
 export function AuthLayout({
@@ -57,6 +58,17 @@ export function AuthLayout({
           {subtitle && <p className="mt-1.5 text-sm text-ink-500">{subtitle}</p>}
           <div className="mt-6">{children}</div>
           {footer && <div className="mt-6 text-sm text-ink-600">{footer}</div>}
+          <p className="mt-8 text-xs leading-5 text-ink-400">
+            By using {LEGAL_ENTITY.tradingName} you accept our{' '}
+            <Link to="/terms" className="underline decoration-ink-300 underline-offset-2 hover:text-ink-700">
+              terms of service
+            </Link>{' '}
+            and{' '}
+            <Link to="/privacy" className="underline decoration-ink-300 underline-offset-2 hover:text-ink-700">
+              privacy &amp; NDPR policy
+            </Link>
+            .
+          </p>
         </div>
       </main>
     </div>

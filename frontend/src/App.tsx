@@ -10,6 +10,8 @@ import VerifyPage from "./pages/auth/VerifyPage";
 import ForgotPasswordPage from "./pages/auth/ForgotPasswordPage";
 import ResetPasswordPage from "./pages/auth/ResetPasswordPage";
 import TrackPage from "./pages/TrackPage";
+import TermsPage from "./pages/legal/TermsPage";
+import PrivacyPage from "./pages/legal/PrivacyPage";
 import AcceptInvitePage from "./pages/auth/AcceptInvitePage";
 import SettingsPage from "./pages/SettingsPage";
 import CustomerHome from "./pages/customer/CustomerHome";
@@ -115,6 +117,11 @@ export default function App() {
         />
         {/* Public tracking: the share link is the credential, so no auth wrapper. */}
         <Route path="/track/:token" element={<TrackPage />} />
+        {/* The two documents the sign-up checkbox points at. Public, indexable,
+            and reachable without an account — a person must be able to read what
+            they are agreeing to before creating one. */}
+        <Route path="/terms" element={<TermsPage />} />
+        <Route path="/privacy" element={<PrivacyPage />} />
         <Route
           path="/forgot-password"
           element={

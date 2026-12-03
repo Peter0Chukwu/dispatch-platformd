@@ -289,9 +289,12 @@ python3 scripts/build-report.py      # regenerate BUILD-REPORT.html
 Demo credentials created by the seed (development only):
 
 ```
-rider    demo.rider@dispatch.test    / Rider@12345
-customer demo.customer@dispatch.test / Customer@12345
-admin    admin@dispatch.test         / Admin@12345
+rider    demo.rider@dispatch.test    / (local seed password)
+customer demo.customer@dispatch.test / (local seed password)
+admin    admin@dispatch.test         / (local seed password)
+
+# Local development accounts from an earlier phase. Passwords are not recorded here any
+# more; production credentials live in documentation/CREDENTIALS.md.
 ```
 
 > **If the capture script fails with 429:** the login limiter allows 10 attempts per 5 minutes per IP, and

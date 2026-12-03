@@ -147,7 +147,17 @@ export default function RegisterRiderPage() {
         </div>
         <label className="flex items-start gap-2.5 text-sm text-ink-600">
           <input type="checkbox" className="mt-0.5 h-4 w-4 rounded border-ink-300" {...register('acceptTerms')} />
-          <span>I confirm the information is accurate and accept the rider agreement and commission terms.</span>
+          <span>
+            I confirm the information is accurate and accept the{' '}
+            <Link to="/terms" target="_blank" className="font-medium text-brand-700 underline underline-offset-2">
+              rider terms
+            </Link>
+            , including the commission terms, and the{' '}
+            <Link to="/privacy" target="_blank" className="font-medium text-brand-700 underline underline-offset-2">
+              Privacy &amp; NDPR Policy
+            </Link>
+            .
+          </span>
         </label>
         {errors.acceptTerms && <p className="text-xs font-medium text-danger-600">{errors.acceptTerms.message}</p>}
 

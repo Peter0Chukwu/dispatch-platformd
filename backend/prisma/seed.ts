@@ -211,7 +211,64 @@ async function seedSuperAdmin() {
   return { email: SUPER_ADMIN.email, password: SUPER_ADMIN.password };
 }
 
+/**
+ * THE FENCE
+ *
+ * This seed ships with a demonstration super admin whose address and password are written
+ * into the repository. On a laptop that is convenience; on a server it is an open admin
+ * console, and it has already happened once — the demo pair still worked on the live site
+ * months after launch.
+ *
+ * So the seed refuses to touch a production database unless someone says, in so many words,
+ * that they mean it:  SEED_ALLOW_PRODUCTION=true. And even then it refuses to seed the
+ * published password, because "I meant to do it" and "I meant to publish my admin password"
+ * are different sentences.
+ *
+ * Seeding a fresh environment is still a supported, documented operation — you just have to
+ * supply a real address and a real password, which you should be doing anyway.
+ */
+const DEMO_ADMIN_EMAIL = 'admin@dispatch.test';
+const DEMO_ADMIN_PASSWORD = 'Admin@12345';
+
+function assertSafeToSeed() {
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (!isProduction) return;
+
+  if (process.env.SEED_ALLOW_PRODUCTION !== 'true') {
+    throw new Error(
+      [
+        'Refusing to seed: NODE_ENV=production.',
+        '',
+        'This seed writes configuration and one super administrator. Running it here by',
+        'accident is how a demonstration password ends up guarding a live business.',
+        'If this is genuinely the database you mean to seed:',
+        '',
+        '  SEED_ALLOW_PRODUCTION=true SUPER_ADMIN_EMAIL=you@yourcompany.com \\',
+        '  SUPER_ADMIN_PASSWORD=<a real password> npm run db:seed',
+        '',
+        'See documentation/CREDENTIALS.md.',
+      ].join('\n'),
+    );
+  }
+
+  if (SUPER_ADMIN.password === DEMO_ADMIN_PASSWORD) {
+    throw new Error(
+      'Refusing to seed the published demonstration password into production. ' +
+        'Set SUPER_ADMIN_PASSWORD to a real password — see documentation/CREDENTIALS.md.',
+    );
+  }
+
+  if (SUPER_ADMIN.email === DEMO_ADMIN_EMAIL) {
+    console.warn(
+      '⚠  Seeding the demonstration address into production. That address is flagged by the ' +
+        'boot-time audit in common/demo-accounts.ts and will be named in the log. ' +
+        'Set SUPER_ADMIN_EMAIL to the owner\'s real address.',
+    );
+  }
+}
+
 async function main() {
+  assertSafeToSeed();
   console.log(`\n🌱 Seeding ${COMPANY.name}…\n`);
   console.log('▶ Roles & permissions');
   await seedPermissionsAndRoles();

@@ -115,9 +115,15 @@ curl -fsS http://127.0.0.1:8080/api/v1/health | jq
 > why scaling the API to three replicas can never produce two migrations racing each other.
 
 > **First admin.** There is no public "make me an admin" route, by design. Either seed a
-> development dataset (`npm run db:seed`, which creates `admin@dispatch.test`) or insert the
-> first `User` row with `type='ADMIN'` and a bcrypt hash directly. Do this **before** putting
-> the URL in front of real staff, and change the password on first sign-in.
+> development dataset (`npm run db:seed`, which creates a super admin from
+> `SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD`) or create the `User` + `Staff` rows with a
+> **real** address and an argon2id hash. Do this **before** putting the URL in front of real
+> staff, and change the password on first sign-in.
+>
+> **Never run the seed against production.** It refuses to run when `NODE_ENV=production`
+> unless `SEED_ALLOW_PRODUCTION=true` is set, because the defaults it ships with
+> (a fixed address and a fixed password) are published in this repository. See
+> `documentation/CREDENTIALS.md`.
 
 ### 2.2 Routine deploy (new version)
 

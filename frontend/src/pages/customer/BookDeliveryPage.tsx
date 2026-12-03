@@ -487,6 +487,17 @@ export default function BookDeliveryPage() {
                       <span className="block text-xs text-ink-500">
                         Prohibited items are not allowed. The recipient must be reachable at the phone number given.
                       </span>
+                      <span className="mt-1 block text-xs text-ink-500">
+                        Read the{' '}
+                        <Link to="/terms" target="_blank" className="font-medium text-brand-700 underline underline-offset-2">
+                          terms of service
+                        </Link>{' '}
+                        and{' '}
+                        <Link to="/privacy" target="_blank" className="font-medium text-brand-700 underline underline-offset-2">
+                          privacy policy
+                        </Link>
+                        .
+                      </span>
                     </span>
                   </label>
                 </div>

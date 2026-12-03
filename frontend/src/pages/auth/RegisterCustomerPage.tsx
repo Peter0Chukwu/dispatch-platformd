@@ -102,7 +102,15 @@ export default function RegisterCustomerPage() {
         <label className="flex items-start gap-2.5 text-sm text-ink-600">
           <input type="checkbox" className="mt-0.5 h-4 w-4 rounded border-ink-300" {...register('acceptTerms')} />
           <span>
-            I agree to the Terms of Service and Privacy Policy, including the processing of my delivery data.
+            I agree to the{' '}
+            <Link to="/terms" target="_blank" className="font-medium text-brand-700 underline underline-offset-2">
+              Terms of Service
+            </Link>{' '}
+            and{' '}
+            <Link to="/privacy" target="_blank" className="font-medium text-brand-700 underline underline-offset-2">
+              Privacy &amp; NDPR Policy
+            </Link>
+            , including the processing of my delivery data.
           </span>
         </label>
         {errors.acceptTerms && <p className="text-xs font-medium text-danger-600">{errors.acceptTerms.message}</p>}

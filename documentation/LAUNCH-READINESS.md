@@ -22,7 +22,7 @@ configuration on the host, paperwork, and the ceremony of a first real delivery.
 | Deployed to production | **0%** | Production is several commits behind: no push routes, no service worker, no "Record a payment", no `storage`/`voice` in the health block. One deploy and one migration fix this |
 | Backups | **Code: yearly. Reality: none** | Supabase Free takes none. The workflow exists; add `SUPABASE_DATABASE_URL` as a GitHub secret |
 | Security housekeeping | **One verified hole** | The demo admin login still works on the live site (see below) |
-| Legal | **Missing** | Terms and privacy page; NDPR statement for the ID documents you keep |
+| Legal | **Written, not yet deployed** | `/terms` and `/privacy` (NDPR) exist as routed pages, linked at sign-up, at booking and in the footer. Fill in the RC number, registered office and contact addresses in `frontend/src/content/legal.ts`, then rebuild the web service |
 | Operations | **Missing** | Uptime monitoring, error tracking, an on-call name |
 | Riders | **Business, not code** | Approve real riders, one real phone, one real road |
 
@@ -34,19 +34,25 @@ The only external dependency left on the critical path is Paystack.
 ### Verified during this assessment
 
 ```
-POST /api/v1/auth/login  {"identifier":"admin@dispatch.test","password":"Admin@12345","audience":"ADMIN"}
-→ 201, accessToken: eyJhbGciOiJIUzI1NiIs…        ← a working ADMIN login, from the open internet
+POST /api/v1/auth/login  {"identifier":"<the seeded demo address>","password":"<the published demo password>","audience":"ADMIN"}
+→ 201, accessToken: eyJ…        ← WAS a working ADMIN login, from the open internet (closed, see below)
 GET  /api/v1/notifications/push/key                → 404  (this code is not deployed)
 GET  /sw.js                                        → 200 text/html (the app shell, not a worker)
 GET  /api/v1/health → payments DEVELOPMENT · maps GEOAPIFY · sms TERMII · email RESEND
                       (no storage, no voice, no push — the deployed API predates them)
 ```
 
-That first line is the most serious thing on this page. A published password for an
+That first line was the most serious thing on this page. A published password for an
 account that can approve riders, move money and read every delivery is not a leftover
-demo, it is an open door. **Disable it in admin → Team before anything else.** The API
-now also audits for these accounts at boot and says so in the log, so it cannot quietly
-come back.
+demo, it is an open door.
+
+> **Closed and re-verified.** The seeded super admin was kept — same `staffCode`, same
+> roles, same `isSuperAdmin`, same history — but renamed to the owner's own address and
+> given a new password (`users.updatedAt` = 2026-12-02 14:56 UTC). Tested afterwards from
+> the open internet: the old address returns `401`, the old password against the new
+> address returns `401`. Nothing in this repository records the credentials any more; see
+> `documentation/CREDENTIALS.md` for where the real one lives and how the first admin is
+> created. The API still audits for seeded accounts at boot, so one cannot quietly return.
 
 The `sms: TERMII` value also means a Termii key is already in place — the SMS work is
 live, whatever the earlier plan said. Test it with the "Send test SMS" button.
@@ -160,8 +166,8 @@ finishes reviewing a CAC certificate.
 | # | Item | Why it matters | Effort |
 | --- | --- | --- | --- |
 | 1 | **No database backups** — Supabase Free takes none, no PITR, 1-day logs | A bad migration on a free project is unrecoverable. This is the one item on this page that can end the business. | Workflow added: `.github/workflows/db-backup.yml` — add one secret and it runs nightly, 30-day retention |
-| 2 | **Demo accounts are live in production** (`admin@dispatch.test`, `demo.rider@dispatch.test`) | A published password is not a demo, it is a breach waiting for a crawler | 5 minutes in admin → Team/Riders — disable, do not delete (history stays) |
-| 3 | **No Terms or Privacy page** | Booking requires ticking "I accept the delivery terms" and there is no such document. You also store ID documents and addresses: NDPR wants a stated purpose, a retention period and a contact | A real document, not code — an hour with a template and your business details |
+| 2 | ~~Demo accounts live in production~~ **Closed** — the seeded super admin was renamed and its password rotated; no `@dispatch.test` account is active; old address and old password both return `401` | A published password is not a demo, it is a breach waiting for a crawler | done |
+| 3 | ~~No Terms or Privacy page~~ **Written** — `/terms` and `/privacy`, NDPR-shaped, describing what the platform actually does (5% commission, 7-day cash window, NIN documents, Supabase in London, Paystack, Termii). Still to do: fill in the entity details and have a Nigerian lawyer read the liability cap and the cross-border wording | Booking required ticking "I accept the delivery terms" and there was no such document, while the platform stores ID documents and addresses | ~2 hours, mostly your details and a legal review |
 | 4 | **No uptime monitoring or error tracking** | You find out from a customer. `/api/v1/health` already returns everything an uptime checker needs | 20 minutes (BetterStack free tier, or UptimeRobot + a health URL) |
 | 5 | **No staff MFA** | Named as the highest-value security addition in `SECURITY-REVIEW.md` §1. Admin accounts can move money | Half a day, after launch is defensible |
 | 6 | Scheduled email digests, session-list UI, tracking trail playback, a role badge rendered twice on admin → Team | Listed in the phase logs as deliberately not built. None of them block a customer | Cosmetic or small |

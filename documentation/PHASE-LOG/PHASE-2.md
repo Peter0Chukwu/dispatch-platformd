@@ -237,8 +237,9 @@ node scripts/capture-phase2.mjs        # browser journey + screenshots
 python3 scripts/build-report.py        # regenerate BUILD-REPORT.html
 ```
 
-**Sign in as the super administrator:** `admin@dispatch.test` / the password printed by `npm run db:seed`
-(`Admin@12345` unless you set `SUPER_ADMIN_PASSWORD`). It is flagged `mustChangePassword`.
+**Sign in as the super administrator:** the address and password printed by `npm run db:seed`
+(dev default: `admin@dispatch.test`, password from `SUPER_ADMIN_PASSWORD`). Local databases only —
+the demo pair was later rotated out of production, see `documentation/CREDENTIALS.md`.
 
 ---
 

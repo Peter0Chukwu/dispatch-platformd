@@ -16,11 +16,16 @@
 
 **Sign-in — one portal selector, three audiences:**
 
-| Portal | Email | Password |
-|---|---|---|
-| **Admin** (start here) | `admin@dispatch.test` | `Admin@12345` |
-| **Customer** | `demo.customer@dispatch.test` | `Customer@12345` |
-| **Rider** | `demo.rider@dispatch.test` | `Rider@12345` |
+| Portal | How to sign in |
+|---|---|
+| **Admin** (start here) | your own admin account — see `documentation/CREDENTIALS.md` |
+| **Customer** | an account you create during the demo (sign-up takes 30 seconds) |
+| **Rider** | a rider you have approved in admin → Riders, or a local test account |
+
+> **The seeded `@dispatch.test` logins are gone from production**, deliberately: a
+> password written in this repository still worked on the live site. Do not reintroduce
+> them. Against a local database (`npm run db:seed`) they still exist, and `LOCAL-SETUP.md`
+> says so.
 
 The data in it is real: 24 deliveries, 10 delivered, ₦28,677 of gross revenue, 4 generated reports, one
 rider currently mid-delivery with a live position — all created by exercising the product, not inserted as

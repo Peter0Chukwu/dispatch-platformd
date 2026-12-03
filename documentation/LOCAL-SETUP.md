@@ -241,6 +241,10 @@ you are up.
 
 Go to **<http://localhost:5173>** and sign in with the super admin from Step 7:
 
+> **Local only.** The password below is written by `npm run db:seed` into *your own machine's*
+> database. It is not, and must never become, a production credential — production's admin
+> belongs to a real person (`documentation/CREDENTIALS.md`).
+
 | | |
 |---|---|
 | Email | `admin@dispatch.test` |
@@ -285,6 +289,9 @@ Sign in at /login as a rider:
 Customer:
   demo.customer@dispatch.test / Customer@12345
 ```
+
+> Again: local database only. These addresses are deliberately refused in production, and
+> the API logs a warning at boot if one of them is ever active there.
 
 If a script stops with **`429 Too many attempts`**, that is a rate limit doing its job. Wait
 60 seconds and run the same script again — they are safe to re-run.
