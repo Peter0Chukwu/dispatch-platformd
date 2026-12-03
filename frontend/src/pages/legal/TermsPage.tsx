@@ -1,5 +1,5 @@
 import { LegalPage } from './LegalPage';
-import { LEGAL_ENTITY, termsSections, CASH_GRACE_DAYS, RIDER_COMMISSION_PCT } from '../../content/legal';
+import { LEGAL_ENTITY, termsSections, CASH_GRACE_HOURS, RIDER_COMMISSION_PCT } from '../../content/legal';
 
 /**
  * The document every customer ticks, and every rider agrees to on application.
@@ -15,7 +15,7 @@ export default function TermsPage() {
       title="Terms of service"
       subtitle="The agreement"
       updated={LEGAL_ENTITY.lastUpdated}
-      intro={`These terms govern every delivery booked through ${LEGAL_ENTITY.tradingName}, and every job a rider accepts. They are written to be read: short sections, plain sentences, no definitions clause hiding the awkward parts. The two things worth knowing before you start are that a rider pays us a ${RIDER_COMMISSION_PCT}% commission on the fare and that unpaid cash commission pauses an account after ${CASH_GRACE_DAYS} days — §5, §6 and §11 explain both.`}
+      intro={`These terms govern every delivery booked through ${LEGAL_ENTITY.tradingName}, and every job a rider accepts. They are written to be read: short sections, plain sentences, no definitions clause hiding the awkward parts. The two things worth knowing before you start are that a rider pays us a ${RIDER_COMMISSION_PCT}% commission on the fare and that unpaid cash commission pauses an account after ${CASH_GRACE_HOURS} hours — §5, §6 and §11 explain both.`}
       sections={termsSections}
       other={{ label: 'Privacy & NDPR', to: '/privacy' }}
     />

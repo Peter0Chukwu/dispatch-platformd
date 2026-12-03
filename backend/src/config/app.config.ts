@@ -148,7 +148,28 @@ export class AppConfig {
   }
   get commissionPercent() { return this.config.get('DEFAULT_COMMISSION_PCT', { infer: true }); }
   /** Days before an unpaid cash commission pauses the rider (0 = never). */
-  get cashCommissionGraceDays(): number { return this.config.get('CASH_COMMISSION_GRACE_DAYS', { infer: true }); }
+  /** Days is derived: everything downstream now runs on hours. */
+  get cashCommissionGraceDays(): number {
+    return Math.max(0, Math.round(this.cashCommissionGraceHours / 24));
+  }
+
+  /**
+   * The settlement window in hours. A deployment that still sets
+   * CASH_COMMISSION_GRACE_DAYS keeps its behaviour (days × 24).
+   */
+  get cashCommissionGraceHours(): number {
+    const legacyDays = this.config.get('CASH_COMMISSION_GRACE_DAYS', { infer: true });
+    if (typeof legacyDays === 'number') return legacyDays * 24;
+    return this.config.get('CASH_COMMISSION_GRACE_HOURS', { infer: true });
+  }
+
+  get companyBankDetails(): { bankName: string; accountName: string; accountNumber: string } {
+    return {
+      bankName: this.config.get('COMPANY_BANK_NAME', { infer: true }),
+      accountName: this.config.get('COMPANY_BANK_ACCOUNT_NAME', { infer: true }),
+      accountNumber: this.config.get('COMPANY_BANK_ACCOUNT_NUMBER', { infer: true }),
+    };
+  }
   get offerTimeoutSeconds() { return this.config.get('DISPATCH_OFFER_TIMEOUT_SECONDS', { infer: true }); }
   get maxActivePerRider() { return this.config.get('DISPATCH_MAX_ACTIVE_PER_RIDER', { infer: true }); }
   get offerBatchSize() { return this.config.get('DISPATCH_OFFER_BATCH_SIZE', { infer: true }); }

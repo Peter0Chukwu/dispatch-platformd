@@ -352,10 +352,50 @@ export interface CashSummary {
   blocked: boolean;
   blockedAt: string | null;
   graceDays: number;
+  /** The settlement window in hours — 24 by default. */
+  graceHours: number;
   message: string;
   offsettableKobo: string;
+  /** A receipt he has sent that the office has not looked at yet. */
+  awaitingReview: boolean;
+  pendingKobo: string;
+  pendingFormatted: string;
+  pendingPayments: PendingCashPayment[];
+  bank: {
+    configured: boolean;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    note: string;
+  };
   debts: CashDebt[];
   formatted: { outstanding: string; settled: string; offsettable: string };
+}
+
+export interface PendingCashPayment {
+  id: string;
+  amountKobo: string;
+  amountFormatted: string;
+  reference: string;
+  submittedAt: string;
+  status: 'PENDING';
+}
+
+export interface CashPaymentRecord {
+  id: string;
+  amountKobo: string;
+  amountFormatted: string;
+  appliedKobo: string;
+  appliedFormatted: string;
+  reference: string;
+  paidAt: string;
+  submittedAt: string;
+  reviewedAt: string | null;
+  note: string | null;
+  status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+  hasReceipt: boolean;
+  rejectionReason: string | null;
+  reviewNote: string | null;
 }
 
 export interface CashSettlementResult {
@@ -396,6 +436,43 @@ export function useSettleCashFromEarnings() {
       // Clearing the last debt lifts a pause, so the offers list can come back.
       void queryClient.invalidateQueries({ queryKey: ['rider', 'offers'] });
     },
+  });
+}
+
+/**
+ * "Here is my receipt."
+ *
+ * This does not settle anything — it puts a claim in front of a human, because a
+ * photograph of a transfer is not a credit. The screen says so before he uploads,
+ * so nobody expects the debt to vanish the moment he taps send.
+ */
+export function useSubmitCashPayment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      amountNaira: number;
+      reference: string;
+      paidAt?: string;
+      note?: string;
+      receipt?: { mimeType: string; base64: string };
+    }) =>
+      api.post<{ id: string; status: string; amountFormatted: string; message: string }>(
+        '/rider/cash/payments',
+        input,
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'cash'] });
+      void queryClient.invalidateQueries({ queryKey: ['rider', 'cash-payments'] });
+    },
+  });
+}
+
+/** Everything he has submitted, and what the office decided. */
+export function useCashPayments() {
+  return useQuery({
+    queryKey: ['rider', 'cash-payments'],
+    queryFn: () => api.get<CashPaymentRecord[]>('/rider/cash/payments'),
+    refetchInterval: 60_000,
   });
 }
 

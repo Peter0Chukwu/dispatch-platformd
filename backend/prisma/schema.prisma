@@ -248,6 +248,12 @@ enum CashCommissionStatus {
   OUTSTANDING
   SETTLED
 }
+enum CashPaymentStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
 
 enum CashSettlementMethod {
   /// Deducted from earnings the platform already owes the rider.
@@ -441,6 +447,7 @@ model Rider {
   tickets     SupportTicket[]
   adjustments RiderAdjustment[]
   cashCommissions RiderCashCommission[]
+  cashPayments    CashCommissionPayment[]
 
   @@index([approvalStatus, availability, branchId])
   @@index([serviceZoneId])
@@ -473,6 +480,7 @@ model Staff {
   createdPricingRules PricingRule[]     @relation("PricingRuleCreator")
   acknowledgedAlerts  AdminAlert[]      @relation("AlertAcknowledger")
   cashSettlements     RiderCashCommission[] @relation("CashCommissionSettler")
+  reviewedCashPayments CashCommissionPayment[] @relation("CashPaymentReviewer")
 
   @@index([branchId])
   @@map("staff")
@@ -1586,4 +1594,53 @@ model CallSession {
   @@index([deliveryId])
   @@index([expiresAt])
   @@map("call_sessions")
+}
+
+/**
+ * A RIDER SAYING "I HAVE PAID" — and the receipt he sends with it
+ *
+ * The commission on a cash job is money in the rider's hand. Until Paystack is
+ * live there is no automatic way to take it back, so the rider transfers to the
+ * company account, photographs the receipt, and an admin confirms against the
+ * bank statement before the debt is cleared.
+ *
+ * The submission is deliberately *not* a settlement: it is a claim. Only
+ * `confirmPayment` moves money, and it refuses to run unless the human clicking
+ * it has ticked that they checked the bank. A rider who submits and is never
+ * reviewed keeps his debts outstanding — but he is not paused either (see
+ * `enforceGrace`), because being punished for the office's backlog is not a rule
+ * anybody agreed to.
+ */
+model CashCommissionPayment {
+  id                 String            @id @default(uuid()) @db.Uuid
+  riderId            String            @db.Uuid
+  /// What he says he sent. May cover several debts, or part of one.
+  amountKobo         BigInt
+  /// Bank transfer reference / session id, exactly as it appears on the receipt.
+  reference          String
+  /// When he says he paid — the date on the receipt, not the upload time.
+  paidAt             DateTime
+  /// Private storage key for the receipt image or PDF.
+  receiptKey         String?
+  receiptMimeType    String?
+  note               String?
+  status             CashPaymentStatus @default(PENDING)
+  reviewedById       String?           @db.Uuid
+  reviewedAt         DateTime?
+  rejectionReason    String?
+  /// What the reviewer wrote when confirming.
+  reviewNote         String?
+  /// The commission rows this confirmation cleared, oldest first.
+  settledCommissionIds String[]       @default([])
+  /// How much of `amountKobo` actually landed on a debt (the rest is unapplied).
+  appliedKobo        BigInt            @default(0)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  rider      Rider  @relation(fields: [riderId], references: [id], onDelete: Cascade)
+  reviewedBy Staff? @relation("CashPaymentReviewer", fields: [reviewedById], references: [id])
+
+  @@index([status, createdAt])
+  @@index([riderId, status])
+  @@map("cash_commission_payments")
 }

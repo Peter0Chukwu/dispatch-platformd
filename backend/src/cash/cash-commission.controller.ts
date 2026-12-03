@@ -4,6 +4,7 @@ import { RequireType } from '../auth/decorators/require-type.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { ZodValidationPipe } from '../common/pipes/zod-validation.pipe';
 import { AppError } from '../common/errors/app-error';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { CashCommissionService } from './cash-commission.service';
 
 const settleSchema = z.object({
@@ -13,6 +14,25 @@ const settleSchema = z.object({
    * phone in traffic is how debts stay unpaid.
    */
   deliveryIds: z.array(z.string().uuid()).max(50).optional(),
+});
+
+const paymentProofSchema = z.object({
+  /** What he transferred, in naira — the rider types what the receipt says. */
+  amountNaira: z.coerce.number().positive().max(1_000_000),
+  reference: z.string().trim().min(3, 'Enter the transfer reference').max(80),
+  paidAt: z.string().datetime().optional(),
+  note: z.string().trim().max(500).optional(),
+  /**
+   * The receipt. Optional, because a rider whose phone camera is broken should
+   * still be able to declare a transfer — but the admin sees "no receipt
+   * attached" and decides accordingly.
+   */
+  receipt: z
+    .object({
+      mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']),
+      base64: z.string().min(32),
+    })
+    .optional(),
 });
 
 const declareSchema = z.object({
@@ -66,6 +86,34 @@ export class CashCommissionController {
   ) {
     if (!riderId) throw AppError.forbidden('Rider profile missing');
     return this.cash.declarePayment(riderId, input);
+  }
+
+  /**
+   * The company account he must pay into. Served from configuration so the
+   * number on his screen is the number the office uses — no WhatsApp screenshots
+   * of account details, which is how riders get defrauded.
+   */
+  @Get('bank-details')
+  bankDetails() {
+    return this.cash.bankDetails();
+  }
+
+  /** "I have paid" — with the receipt. This does not clear the debt. */
+  @Post('payments')
+  @RateLimit({ points: 10, windowSeconds: 3600, keyBy: 'ip' })
+  submitPayment(
+    @CurrentUser('riderId') riderId: string | undefined,
+    @Body(new ZodValidationPipe(paymentProofSchema)) input: z.infer<typeof paymentProofSchema>,
+  ) {
+    if (!riderId) throw AppError.forbidden('Rider profile missing');
+    return this.cash.submitPaymentProof(riderId, input);
+  }
+
+  /** Everything he has submitted, with the status the office gave it. */
+  @Get('payments')
+  payments(@CurrentUser('riderId') riderId: string | undefined) {
+    if (!riderId) throw AppError.forbidden('Rider profile missing');
+    return this.cash.riderPayments(riderId);
   }
 
   /** The statement, one row per cash job. */

@@ -15,6 +15,8 @@ export interface OutboundMessage {
     | 'SECURITY_ALERT'
     /** A dispatch offer, sent because a rider may not have the app open. */
     | 'DISPATCH_OFFER'
+    /** Cash commission: proof received, confirmed, rejected. */
+    | 'CASH_COMMISSION'
     /** Sent from the admin console's messaging test. */
     | 'SMS_TEST'
     | 'EMAIL_TEST';

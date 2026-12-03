@@ -24,6 +24,8 @@ export type ErrorCode =
   /** A rider is holding company cash commission past its due date. */
   | 'CASH_COMMISSION_PAUSED'
   | 'NOTHING_OWED'
+  /** A submitted commission payment does not clear any outstanding debt. */
+  | 'NOTHING_COVERED'
   | 'EMAIL_ALREADY_EXISTS'
   | 'SELF_ACTION_FORBIDDEN'
   | 'LAST_SUPER_ADMIN'

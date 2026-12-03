@@ -15,6 +15,11 @@ const ALL: Array<NavItem & { permission?: string }> = [
   { to: "/admin/riders", label: "Riders", permission: "rider:read" },
   { to: "/admin/customers", label: "Customers", permission: "customer:read" },
   { to: "/admin/finance", label: "Finance", permission: "finance:read" },
+  {
+    to: "/admin/finance/cash-payments",
+    label: "Commission payments",
+    permission: "finance:read",
+  },
   { to: "/admin/reports", label: "Reports", permission: "report:generate" },
   { to: "/admin/pricing", label: "Pricing", permission: "pricing:read" },
   { to: "/admin/locations", label: "Saved places", permission: "settings:read" },

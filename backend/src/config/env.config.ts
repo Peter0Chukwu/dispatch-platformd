@@ -127,7 +127,28 @@ export const envSchema = z.object({
    * Days a rider may hold the company's cash commission before his account is
    * paused automatically. 0 disables the automatic pause entirely.
    */
-  CASH_COMMISSION_GRACE_DAYS: z.coerce.number().int().min(0).max(365).default(7),
+  /**
+   * How long a rider may hold the company's commission before the automatic pause.
+   * Hours, not days: a cash job is same-day money, and 24 hours is long enough for
+   * a rider to get to a bank and short enough that the debt does not go stale.
+   *
+   * 0 disables the automatic pause entirely, which is a legitimate opening-week
+   * choice while riders are still learning the rule.
+   */
+  CASH_COMMISSION_GRACE_HOURS: z.coerce.number().int().min(0).max(8760).default(24),
+  /**
+   * @deprecated Kept so an existing deployment that set days does not silently
+   * change behaviour on upgrade. When it is present it wins, converted to hours.
+   */
+  CASH_COMMISSION_GRACE_DAYS: z.coerce.number().int().min(0).max(365).optional(),
+
+  /* ── The account riders transfer cash commission into ──────────────────────
+   * Shown on the rider's cash-owed screen. Empty strings hide the block rather
+   * than printing an account number that does not exist.
+   */
+  COMPANY_BANK_NAME: z.string().trim().max(80).default(''),
+  COMPANY_BANK_ACCOUNT_NAME: z.string().trim().max(120).default(''),
+  COMPANY_BANK_ACCOUNT_NUMBER: z.string().trim().max(20).default(''),
   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(45),
   DISPATCH_MAX_ACTIVE_PER_RIDER: z.coerce.number().int().positive().default(2),
   /** How many riders receive the same offer at once. First to accept wins. */

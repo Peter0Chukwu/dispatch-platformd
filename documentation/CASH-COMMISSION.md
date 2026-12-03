@@ -37,8 +37,8 @@ Every cash job creates a **debt the rider owes the company**: one
 `rider_cash_commissions` row, dated, priced at exactly the commission on that job.
 The debt is visible on his dashboard with the amount and the due date. He clears it
 one of three ways — out of earnings we already hold, by declaring a bank transfer, or
-by handing cash to an agent. If he has not cleared it after the grace period
-(`CASH_COMMISSION_GRACE_DAYS`, 7 by default) his account is **paused automatically**;
+by handing cash to an agent. If he has not cleared it within the settlement window
+(`CASH_COMMISSION_GRACE_HOURS`, **24 by default**) his account is **paused automatically**;
 the moment the debt is settled it is **released automatically**. No staff member is
 needed for either.
 
@@ -107,7 +107,7 @@ Cash owed (see §4).
 
 ---
 
-## 4. The grace period and the account-wide pause
+## 4. The settlement window and the account-wide pause
 
 `CashCommissionScheduler` runs the same way as the earnings sweep: once at boot, then
 every 60 seconds (`CASH_COMMISSION_SCHEDULER=off` disables it).
@@ -141,38 +141,68 @@ it is cleared."*
   His `availability` is **not** changed — see the table above.
 * **Release:** settling the last debt clears `cashBlockedAt` in the same transaction and
   logs it. The very next offer is his to take; no staff member and no sweep is involved.
-* `CASH_COMMISSION_GRACE_DAYS=0` switches the automatic pause off while keeping the
+* `CASH_COMMISSION_GRACE_HOURS=0` switches the automatic pause off while keeping the
   debt, the screen and the manual tools.
+* **A rider with a receipt awaiting confirmation is never paused by the sweep.** If he has
+  submitted a payment that nobody has reviewed, the delay is the office's, so skipping him
+  is the only fair rule. He is paused the moment that receipt is rejected, not before.
 
 `dueAt` is stored per debt at the moment it is created, so changing the setting can never
 move a deadline a rider is already racing.
 
-## 5. Why a declared transfer credits "clearing" and not the bank
+## 5. Paying by transfer: the receipt, and the confirmation
 
-A rider saying "I have sent it" is a declaration, not a reconciliation. The journal
-therefore posts:
+Until card payments are live there is no automatic way to pull the company's commission back
+out of a rider's hand, so the flow is deliberately manual and deliberately double-checked.
 
 ```
-Dr 1000_CASH_CLEARING     (amount)   ← money we have been told about, not yet matched
-Cr 1100_RIDER_CASH_RECEIVABLE
+rider transfers to the company account
+        │
+        ▼
+POST /rider/cash/payments   { amountNaira, reference, paidAt, receipt{base64} }
+        │  → cash_commission_payments row, status PENDING
+        │  → admin alert + realtime ping + the rider sees "waiting for confirmation"
+        │
+        │   ← the debt is NOT touched, the ledger does NOT move
+        ▼
+admin opens Finance → Commission payments
+        │  sees the receipt image, the reference, the amount, the rider
+        ▼
+POST /admin/finance/cash-commissions/payments/:id/confirm   { bankVerified: true, note }
+        │  ← refuses without `bankVerified: true` (a 400, not a shrug)
+        ▼
+oldest debts cleared · ledger posted · pause lifted · SMS to the rider
 ```
 
-exactly as the existing admin "record offline payment" flow does. The rider is not
-stranded waiting for an accountant to open a bank statement, and the books never claim
-cash the bank has not confirmed. Finance moves `1000 → 1030_BANK_MAIN` when the
-transfer lands on the statement.
+Rules that make this safe rather than theatrical:
 
-| Method | Debit | Credit |
+* **A receipt is a claim, not a credit.** Nothing moves until a person confirms. A screenshot
+  is trivial to forge; a bank statement is not.
+* **`bankVerified` is required by the API**, not just by the UI. A settlement cannot be posted
+  by a client that never showed the warning.
+* **Applied oldest-first, whole debts only.** The deadline a rider is racing moves in the order
+  he incurred it. Any surplus is reported as unapplied rather than quietly absorbed.
+* **Rejecting is not a punishment.** The reason goes back to the rider verbatim by SMS and on
+  his screen, because that is the only way he can fix it.
+* **A pending receipt suspends the pause.** See §4.
+* Every confirmation and rejection writes an audit row with the staff member, the amount, the
+  reference and the note.
+
+Endpoints:
+
+| Method | Path | Who |
 | --- | --- | --- |
-| `EARNINGS_OFFSET` | `2100_RIDER_EARNINGS_PAYABLE` | `1100_RIDER_CASH_RECEIVABLE` |
-| `BANK_TRANSFER` | `1000_CASH_CLEARING` | `1100_RIDER_CASH_RECEIVABLE` |
-| `CASH` (agent) | `1000_CASH_CLEARING` | `1100_RIDER_CASH_RECEIVABLE` |
-| `ADJUSTMENT` (write-off) | `4900_OTHER_INCOME` | `1100_RIDER_CASH_RECEIVABLE` |
+| `GET` | `/rider/cash/bank-details` | rider — the company account, from config |
+| `POST` | `/rider/cash/payments` | rider — submit a claim with an optional receipt |
+| `GET` | `/rider/cash/payments` | rider — his own submissions and their status |
+| `GET` | `/admin/finance/cash-commissions/payments?status=PENDING` | staff with `finance:read` |
+| `GET` | `/admin/finance/cash-commissions/payments/:id/receipt` | staff with `finance:read`, streamed, `no-store` |
+| `POST` | `/admin/finance/cash-commissions/payments/:id/confirm` | staff with `finance:refund:write` |
+| `POST` | `/admin/finance/cash-commissions/payments/:id/reject` | staff with `finance:refund:write` |
 
-Every settlement is idempotent on the ids of the debts it clears, so a double tap
-returns "This commission has already been cleared", never a second journal entry.
-
----
+The old `POST /rider/cash/declare-payment` still exists for the rider who hands cash to an
+agent, but the app now sends riders down the receipt route, because a declaration with no
+evidence clears a debt on one person's word.
 
 ## 6. The office's side
 
@@ -193,7 +223,9 @@ A rider cannot reach any of these; a support agent cannot wipe a debt.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `CASH_COMMISSION_GRACE_DAYS` | `7` | days before an unpaid debt pauses the account; `0` = never |
+| `CASH_COMMISSION_GRACE_HOURS` | `24` | hours before an unpaid debt pauses the account; `0` = never |
+| `CASH_COMMISSION_GRACE_DAYS` | unset | **deprecated** — honoured if set, converted to hours |
+| `COMPANY_BANK_NAME` / `COMPANY_BANK_ACCOUNT_NAME` / `COMPANY_BANK_ACCOUNT_NUMBER` | empty | the account shown to riders on the cash-owed screen; empty hides the block |
 | `CASH_COMMISSION_SCHEDULER` | on | `off` stops the automatic pause/release, keeps everything else |
 | `DEFAULT_COMMISSION_PCT` | `5` | the commission rate (a rider's own `commissionRatePct` wins) |
 

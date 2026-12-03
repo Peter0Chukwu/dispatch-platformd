@@ -398,6 +398,11 @@ export interface CashCommissionTotals {
   settledCount: number;
   pausedRiders: number;
   graceDays: number;
+  /** The settlement window in hours — 24 by default. */
+  graceHours: number;
+  graceLabel: string;
+  /** Receipts waiting for a human to check the bank. */
+  paymentsAwaitingConfirmation: number;
   formatted: { outstanding: string; overdue: string; settled: string };
 }
 
@@ -440,6 +445,95 @@ export function useSettleCashCommission() {
         { method: input.method, reference: input.reference, deliveryIds: input.deliveryIds },
       ),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-commissions'] });
+    },
+  });
+}
+
+/* ══════════════════ COMMISSION PAYMENTS AWAITING CONFIRMATION ══════════════
+ * The rider sends a receipt; a human compares it with the bank statement and
+ * either confirms or rejects it. Nothing settles on the strength of a photo.
+ */
+
+export interface CashPaymentQueueItem {
+  id: string;
+  amountKobo: string;
+  amountFormatted: string;
+  appliedKobo: string;
+  appliedFormatted: string;
+  reference: string;
+  paidAt: string;
+  submittedAt: string;
+  reviewedAt: string | null;
+  note: string | null;
+  status: 'PENDING' | 'CONFIRMED' | 'REJECTED';
+  hasReceipt: boolean;
+  rejectionReason: string | null;
+  reviewNote: string | null;
+  rider: { id: string; riderCode: string; name: string; phone: string | null };
+  reviewedBy: string | null;
+}
+
+export interface CashPaymentQueue {
+  items: CashPaymentQueueItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+  pendingCount: number;
+  pendingKobo: string;
+  pendingFormatted: string;
+}
+
+export function useCashPaymentQueue(status: 'PENDING' | 'CONFIRMED' | 'REJECTED' = 'PENDING', page = 1) {
+  return useQuery({
+    queryKey: ['admin', 'cash-payments', status, page],
+    queryFn: () =>
+      api.get<CashPaymentQueue>(
+        `/admin/finance/cash-commissions/payments?status=${status}&page=${page}&pageSize=50`,
+      ),
+    refetchInterval: 60_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/**
+ * `bankVerified` is the reviewer asserting they saw the money. The API refuses
+ * the call without it, so the checkbox in the modal is not decoration — it is
+ * the difference between a records system and a wish.
+ */
+export function useConfirmCashPayment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { paymentId: string; bankVerified: true; note?: string }) =>
+      api.post<{
+        status: string;
+        appliedFormatted: string;
+        unappliedFormatted: string;
+        settledCount: number;
+        unblocked: boolean;
+        stillOwingKobo: string;
+      }>(`/admin/finance/cash-commissions/payments/${input.paymentId}/confirm`, {
+        bankVerified: input.bankVerified,
+        ...(input.note ? { note: input.note } : {}),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-payments'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-commissions'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'dashboard'] });
+    },
+  });
+}
+
+export function useRejectCashPayment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { paymentId: string; reason: string }) =>
+      api.post<{ status: string; reason: string }>(
+        `/admin/finance/cash-commissions/payments/${input.paymentId}/reject`,
+        { reason: input.reason },
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-payments'] });
       void queryClient.invalidateQueries({ queryKey: ['admin', 'cash-commissions'] });
     },
   });

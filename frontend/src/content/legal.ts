@@ -61,8 +61,12 @@ export const registrationLabel = LEGAL_ENTITY.rcNumber ? ` (${LEGAL_ENTITY.rcNum
 /** ` · +234 803 000 0000`, or nothing when no phone number is published. */
 export const phoneLabel = LEGAL_ENTITY.supportPhone ? ` · ${LEGAL_ENTITY.supportPhone}` : '';
 
-/** How long we hold rider money before pausing the account. Must match the backend. */
-export const CASH_GRACE_DAYS = 7;
+/**
+ * How long a rider may hold the company's commission before the automatic pause.
+ * Hours now, not days — one working day to get to a bank. Must match the backend
+ * (`CASH_COMMISSION_GRACE_HOURS`, default 24).
+ */
+export const CASH_GRACE_HOURS = 24;
 /** Commission charged to the rider, separate from any payment-processor fee. */
 export const RIDER_COMMISSION_PCT = 5;
 /** Liability ceiling per delivery, unless the customer bought extra cover. */
@@ -186,14 +190,14 @@ export const termsSections: LegalSection[] = [
     blocks: [
       {
         kind: 'p',
-        text: `When a rider collects a cash fare, that money is held for us until the rider settles our ${RIDER_COMMISSION_PCT}% commission on the job. A rider who owes commission may continue to work while the amount is within the settlement window, which is ${CASH_GRACE_DAYS} days from the day the cash job was completed.`,
+        text: `When a rider collects a cash fare, that money is held for us until the rider settles our ${RIDER_COMMISSION_PCT}% commission on the job. A rider who owes commission may continue to work while the amount is within the settlement window, which is ${CASH_GRACE_HOURS} hours from the day the cash job was completed.`,
       },
       {
         kind: 'list',
         items: [
-          `If commission on a cash job is still unpaid ${CASH_GRACE_DAYS} days after that job was completed, the rider’s account is paused automatically. A paused rider can still sign in and can still see exactly what is owed, but cannot accept new delivery requests.`,
-          'The pause is lifted when the amount owed is settled — by paying the commission into the account shown on the cash-owed screen, or by offsetting it against earnings, where the platform offers that option.',
-          'We send reminders by SMS and in-app notification before and during the grace period. Being paused on day eight should not be a surprise to anybody.',
+          `If commission on a cash job is still unpaid ${CASH_GRACE_HOURS} hours after that job was completed, the rider’s account is paused automatically. A paused rider can still sign in and can still see exactly what is owed, but cannot accept new delivery requests.`,
+          'The pause is lifted when the amount owed is settled — by offsetting it against earnings where the platform offers that, or by transferring it to the company account shown on the cash-owed screen and sending the receipt. A transfer is applied when the office has seen the money in the bank and confirmed it; until then the debt remains, and the rider is not paused while the confirmation is pending.',
+          'We send reminders by SMS and in-app notification before and during the window. Being paused an hour after the deadline should not be a surprise to anybody.',
           'Unpaid commission is a debt owed to us and may be recovered, together with reasonable recovery costs, where the amount justifies it.',
           'Disputing a cash job does not suspend the pause. Tell support, keep the money you collected, and we will adjust the ledger once we have checked the records.',
         ],

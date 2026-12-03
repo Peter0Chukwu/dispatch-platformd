@@ -17,7 +17,12 @@ import {
 } from '../../components/ui';
 import { useApiError } from '../../contexts/AuthContext';
 import { RIDER_NAV } from './nav';
-import { useCashCommission, useDeclareCashPayment, useSettleCashFromEarnings } from '../../hooks/useRider';
+import {
+  useCashCommission,
+  useCashPayments,
+  useSettleCashFromEarnings,
+  useSubmitCashPayment,
+} from '../../hooks/useRider';
 
 const dateOf = (value: string | null) =>
   value ? new Date(value).toLocaleDateString('en-NG', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
@@ -40,14 +45,18 @@ const dateOf = (value: string | null) =>
 export default function CashOwedPage() {
   const cash = useCashCommission();
   const settle = useSettleCashFromEarnings();
-  const declare = useDeclareCashPayment();
   const { notify } = useToast();
   const [searchParams] = useSearchParams();
   /** He was sent here from an offer he tapped accept on — say so, plainly. */
   const cameFromOffer = searchParams.get('from') === 'offer';
 
+  const payments = useCashPayments();
+  const submitProof = useSubmitCashPayment();
+
   const [reference, setReference] = useState('');
-  const [showTransfer, setShowTransfer] = useState(false);
+  const [amountNaira, setAmountNaira] = useState('');
+  const [paidAt, setPaidAt] = useState(() => new Date().toISOString().slice(0, 10));
+  const [receipt, setReceipt] = useState<{ mimeType: string; base64: string; name: string } | null>(null);
 
   const data = cash.data;
   const outstanding = data ? BigInt(data.outstandingKobo) : 0n;
@@ -73,23 +82,22 @@ export default function CashOwedPage() {
     }
   };
 
-  const declareTransfer = async () => {
+  const submitTransfer = async () => {
     try {
-      const result = await declare.mutateAsync({ method: 'BANK_TRANSFER', reference: reference.trim() });
-      setShowTransfer(false);
-      setReference('');
-      notify({
-        tone: 'success',
-        title: 'Payment recorded',
-        description:
-          result.unblocked
-            ? 'Your account is active again. Our finance team will match the transfer to your reference.'
-            : `Recorded ${result.formatted.settled}. You still owe ${result.formatted.stillOwing}.`,
+      const result = await submitProof.mutateAsync({
+        amountNaira: Number(amountNaira),
+        reference: reference.trim(),
+        paidAt: paidAt ? new Date(paidAt).toISOString() : undefined,
+        ...(receipt ? { receipt: { mimeType: receipt.mimeType, base64: receipt.base64 } } : {}),
       });
+      notify({ tone: 'success', title: 'Receipt sent', description: result.message });
+      setAmountNaira('');
+      setReference('');
+      setReceipt(null);
     } catch (error) {
       notify({
         tone: 'error',
-        title: 'Could not record that payment',
+        title: 'Could not send that receipt',
         description: useApiError(error) ?? 'Please try again.',
       });
     }
@@ -137,6 +145,12 @@ export default function CashOwedPage() {
             {data.message}
           </Alert>
         )}
+        {data.awaitingReview && (
+          <Alert tone="info" title={`${data.pendingFormatted} waiting for confirmation`}>
+            We have your receipt. Finance checks the bank before applying it, so it is not cleared yet —
+            and you will not be paused while it waits.
+          </Alert>
+        )}
         {!data.blocked && data.overdueCount > 0 && (
           <Alert tone="warning" title="This is overdue">
             {data.message} Your account will be paused automatically if it stays unpaid.
@@ -148,7 +162,11 @@ export default function CashOwedPage() {
           <StatCard
             label="Next due"
             value={data.nextDueAt ? dateOf(data.nextDueAt) : '—'}
-            delta={outstanding > 0n ? `pay within ${data.graceDays} days` : undefined}
+            delta={
+              outstanding > 0n
+                ? `pay within ${data.graceHours === 24 ? '24 hours' : `${data.graceHours} hours`}`
+                : undefined
+            }
           />
           <StatCard label="Cleared to date" value={data.formatted.settled} />
         </div>
@@ -187,38 +205,169 @@ export default function CashOwedPage() {
             </div>
 
             <div className="rounded-xl border border-ink-200 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-semibold text-ink-900">I have sent a transfer</p>
-                  <p className="mt-0.5 text-[13px] text-ink-500">
-                    Pay to Traders Welfare Logistics and enter the reference your bank gave you.
-                  </p>
-                </div>
-                <Button variant="secondary" onClick={() => setShowTransfer((open) => !open)}>
-                  {showTransfer ? 'Cancel' : 'Enter reference'}
-                </Button>
-              </div>
-              {showTransfer && (
-                <div className="mt-3 space-y-3">
+              <p className="text-sm font-semibold text-ink-900">Pay by transfer</p>
+              <p className="mt-0.5 text-[13px] text-ink-500">
+                Transfer the commission to the company account below, then upload the receipt. Finance
+                checks the bank and confirms it — you do not have to phone anybody.
+              </p>
+
+              {data.bank.configured ? (
+                <dl className="mt-3 grid gap-2 rounded-lg bg-ink-50 p-3 text-[13px] sm:grid-cols-3">
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wide text-ink-400">Bank</dt>
+                    <dd className="font-semibold text-ink-900">{data.bank.bankName}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wide text-ink-400">Account name</dt>
+                    <dd className="font-semibold text-ink-900">{data.bank.accountName || '—'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wide text-ink-400">Account number</dt>
+                    <dd className="font-mono text-sm font-semibold text-ink-900">{data.bank.accountNumber}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <Alert tone="warning" title="The company account is not set up yet">
+                  Contact the office before sending any money. Do not pay into an account number you were
+                  given over WhatsApp or by a rider.
+                </Alert>
+              )}
+
+              <div className="mt-3 space-y-3">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Amount you transferred (₦)"
+                    placeholder={data.formatted.outstanding}
+                    inputMode="decimal"
+                    value={amountNaira}
+                    onChange={(event) => setAmountNaira(event.target.value.replace(/[^0-9.]/g, ''))}
+                    hint="Exactly what left your account."
+                  />
                   <Input
                     label="Transfer reference"
                     placeholder="e.g. GTB-20261130-8842"
                     value={reference}
                     onChange={(event) => setReference(event.target.value)}
-                    hint="The session ID or narration on your bank receipt. Finance uses it to match the money."
+                    hint="The session ID or narration on your bank receipt."
                   />
-                  <Button
-                    onClick={() => void declareTransfer()}
-                    isLoading={declare.isPending}
-                    disabled={reference.trim().length < 3}
-                    fullWidth
-                  >
-                    Record that I have paid
-                  </Button>
                 </div>
-              )}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Date you paid"
+                    type="date"
+                    value={paidAt}
+                    onChange={(event) => setPaidAt(event.target.value)}
+                  />
+                  <div>
+                    <label className="text-[13px] font-medium text-ink-700" htmlFor="receipt">
+                      Receipt (photo or PDF)
+                    </label>
+                    <input
+                      id="receipt"
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,application/pdf"
+                      className="mt-1 block w-full rounded-lg border border-ink-300 px-3 py-2 text-[13px] file:mr-3 file:rounded-md file:border-0 file:bg-ink-100 file:px-3 file:py-1.5 file:text-[13px] file:font-medium"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (!file) {
+                          setReceipt(null);
+                          return;
+                        }
+                        if (file.size > 5 * 1024 * 1024) {
+                          notify({ tone: 'error', title: 'That file is too large', description: 'Keep it under 5 MB.' });
+                          event.target.value = '';
+                          return;
+                        }
+                        const reader = new FileReader();
+                        reader.onload = () =>
+                          setReceipt({
+                            mimeType: file.type,
+                            base64: String(reader.result ?? ''),
+                            name: file.name,
+                          });
+                        reader.readAsDataURL(file);
+                      }}
+                    />
+                    <p className="mt-1 text-[12px] text-ink-500">
+                      {receipt ? `Selected: ${receipt.name}` : 'A screenshot from your bank app is fine.'}
+                    </p>
+                  </div>
+                </div>
+
+                <Alert tone="info" title="Nothing is cleared until finance confirms it">
+                  Your debt stays on this screen until the office sees the money in the company account.
+                  While your receipt is waiting, you will not be paused.
+                </Alert>
+
+                <Button
+                  onClick={() => void submitTransfer()}
+                  isLoading={submitProof.isPending}
+                  disabled={
+                    !data.bank.configured ||
+                    reference.trim().length < 3 ||
+                    !(Number(amountNaira) > 0)
+                  }
+                  fullWidth
+                >
+                  Send receipt for confirmation
+                </Button>
+              </div>
             </div>
+
           </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="Your transfer receipts"
+            subtitle="Each one is reviewed against the bank statement before it clears a debt."
+          />
+          {payments.isLoading ? (
+            <CardBody>
+              <Spinner />
+            </CardBody>
+          ) : (payments.data ?? []).length === 0 ? (
+            <CardBody>
+              <EmptyState
+                title="No receipts yet"
+                description="When you upload one, it appears here with the office's decision."
+              />
+            </CardBody>
+          ) : (
+            <div className="divide-y divide-ink-100">
+              {(payments.data ?? []).map((payment) => (
+                <div key={payment.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                  <div>
+                    <p className="text-sm font-semibold text-ink-900">
+                      {payment.amountFormatted} · {payment.reference}
+                    </p>
+                    <p className="mt-0.5 text-[12px] text-ink-500">
+                      Sent {dateOf(payment.submittedAt)}
+                      {payment.status === 'CONFIRMED' && payment.reviewedAt
+                        ? ` · confirmed ${dateOf(payment.reviewedAt)}`
+                        : ''}
+                      {payment.rejectionReason ? ` · ${payment.rejectionReason}` : ''}
+                    </p>
+                  </div>
+                  <Badge
+                    tone={
+                      payment.status === 'CONFIRMED'
+                        ? 'success'
+                        : payment.status === 'REJECTED'
+                          ? 'danger'
+                          : 'warning'
+                    }
+                  >
+                    {payment.status === 'CONFIRMED'
+                      ? 'Confirmed'
+                      : payment.status === 'REJECTED'
+                        ? 'Rejected'
+                        : 'Awaiting confirmation'}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          )}
         </Card>
 
         <Card>
